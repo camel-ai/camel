@@ -67,6 +67,7 @@ CAMEL supports a wide range of models, including [OpenAI’s GPT series](https:/
 | **CometAPI**     | [supported models](https://api.cometapi.com/pricing) |
 | **Nebius**       | [supported models](https://tokenfactory.nebius.com/model-catalog.md) |
 | **OpenRouter**   | [supported models](https://openrouter.ai/models) |
+| **Inference.net** | [supported models](https://inference.net/models) |
 | **OrcaRouter**   | [supported models](https://www.orcarouter.ai/models) |
 | **PPIO**         | [supported models](https://ppio.com/model-api/console) |
 | **LiteLLM**      | [supported models](https://docs.litellm.ai/docs/providers) |
@@ -428,6 +429,43 @@ Integrate your favorite models into CAMEL-AI with straightforward Python calls. 
   ```
 
   **Available Models:** View the full list of models available through OpenRouter at [openrouter.ai/models](https://openrouter.ai/models).
+
+  </Tab>
+
+  <Tab title="Inference.net">
+
+  Connect to serverless open-weights and frontier models via [Inference.net](https://inference.net/)'s OpenAI-compatible API:
+
+  **Setup:** Export your Inference.net API key as an environment variable:
+
+  ```bash
+  export INFERENCE_API_KEY="your_inference_api_key"
+  ```
+
+  ```python
+  import os
+  from camel.models import ModelFactory
+  from camel.types import ModelPlatformType
+  from camel.agents import ChatAgent
+
+  model = ModelFactory.create(
+      model_platform=ModelPlatformType.OPENAI_COMPATIBLE_MODEL,
+      model_type="deepseek-v4.1-flash-1017",
+      url="https://api.inference.net/v1",
+      api_key=os.getenv("INFERENCE_API_KEY"),
+      model_config_dict={"temperature": 0.2},
+  )
+
+  agent = ChatAgent(
+      system_message="You are a helpful assistant.",
+      model=model
+  )
+
+  response = agent.step("Explain quantum computing in simple terms.")
+  print(response.msgs[0].content)
+  ```
+
+  **Available Models:** Browse live model IDs (including `deepseek-v4.1-flash-1017`, `moonshotai/kimi-k3.1-pro`, and `glm-5.3`) at [inference.net/models](https://inference.net/models) or query `https://api.inference.net/v1/models`.
 
   </Tab>
 
