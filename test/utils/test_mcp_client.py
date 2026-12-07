@@ -20,7 +20,7 @@ import json
 import tempfile
 from pathlib import Path
 from typing import Any, Optional, Union
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import mcp.types as types
 import pytest
@@ -900,6 +900,100 @@ class TestGenerateFunctionFromMCPToolContent:
 
         assert result == "first\nsecond\nthird"
         assert result.split("\n") == ["first", "second", "third"]
+
+
+class TestToolsListPagination:
+    r"""``tools/list`` pagination must be followed to the last page (#4593).
+
+    The MCP spec lets a server split ``tools/list`` across pages and expects
+    the client to send the returned ``nextCursor`` back until the server stops
+    returning one. Reading only the first page silently drops every later
+    tool.
+    """
+
+    @staticmethod
+    def _tool(name: str) -> types.Tool:
+        return types.Tool(
+            name=name,
+            description="",
+            inputSchema={"type": "object", "properties": {}},
+        )
+
+    @classmethod
+    def _session(cls, pages: list) -> AsyncMock:
+        session = AsyncMock()
+        session.initialize = AsyncMock(return_value=None)
+        session.list_tools = AsyncMock(side_effect=pages)
+        return session
+
+    @pytest.mark.asyncio
+    async def test_connect_loads_every_tools_page(self):
+        """Connecting must collect tools from all pages, not only the first."""
+        from contextlib import asynccontextmanager
+        from unittest.mock import patch
+
+        client = MCPClient({"command": "fake-command", "timeout": 5.0})
+        page_one = types.ListToolsResult(
+            tools=[self._tool("first")], nextCursor="page-2"
+        )
+        page_two = types.ListToolsResult(
+            tools=[self._tool("second")], nextCursor=None
+        )
+        mock_session = self._session([page_one, page_two])
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+
+        @asynccontextmanager
+        async def fake_transport(override_transport=None):
+            yield MagicMock(), MagicMock()
+
+        with (
+            patch.object(
+                client, "_create_transport", side_effect=fake_transport
+            ),
+            patch(
+                "camel.utils.mcp_client.ClientSession",
+                return_value=mock_session,
+            ),
+        ):
+            await client._establish_connection()
+
+        assert [tool.name for tool in client._tools] == ["first", "second"]
+        assert mock_session.list_tools.await_args_list == [
+            call(cursor=None),
+            call(cursor="page-2"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_mcp_tools_merges_every_page(self):
+        """The result must contain the union of every page and no cursor."""
+        client = MCPClient({"command": "fake-command"})
+        page_one = types.ListToolsResult(
+            tools=[self._tool("first")], nextCursor="page-2"
+        )
+        page_two = types.ListToolsResult(
+            tools=[self._tool("second")], nextCursor=None
+        )
+        client._session = self._session([page_one, page_two])
+
+        result = await client.list_mcp_tools()
+
+        assert [tool.name for tool in result.tools] == ["first", "second"]
+        assert result.nextCursor is None
+
+    @pytest.mark.asyncio
+    async def test_repeated_cursor_terminates_instead_of_looping(self):
+        """A server that repeats a cursor must not cause an endless request."""
+        client = MCPClient({"command": "fake-command"})
+        stuck = types.ListToolsResult(
+            tools=[self._tool("looping")], nextCursor="same-cursor"
+        )
+        client._session = self._session([stuck, stuck, stuck])
+
+        result = await client.list_mcp_tools()
+
+        assert [tool.name for tool in result.tools] == ["looping", "looping"]
+        assert client._session.list_tools.await_count == 2
 
 
 if __name__ == "__main__":
