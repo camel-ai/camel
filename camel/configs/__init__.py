@@ -33,6 +33,7 @@ from .groq_config import GROQ_API_PARAMS, GroqConfig
 from .internlm_config import INTERNLM_API_PARAMS, InternLMConfig
 from .litellm_config import LITELLM_API_PARAMS, LiteLLMConfig
 from .lmstudio_config import LMSTUDIO_API_PARAMS, LMStudioConfig
+from .lunomi_config import LUNOMI_API_PARAMS, LunomiConfig
 from .minimax_config import MINIMAX_API_PARAMS, MinimaxConfig
 from .mistral_config import MISTRAL_API_PARAMS, MistralConfig
 from .modelscope_config import MODELSCOPE_API_PARAMS, ModelScopeConfig
@@ -72,6 +73,7 @@ __all__ = [
     'ANTHROPIC_API_PARAMS',
     'ATLASCLOUD_API_PARAMS',
     'AVIAN_API_PARAMS',
+    'LUNOMI_API_PARAMS',
     'BEDROCK_API_PARAMS',
     'CEREBRAS_API_PARAMS',
     'COHERE_API_PARAMS',
@@ -116,6 +118,7 @@ __all__ = [
     'AnthropicConfig',
     'AtlasCloudConfig',
     'AvianConfig',
+    'LunomiConfig',
     'BaseConfig',
     'BedrockConfig',
     'CerebrasConfig',
