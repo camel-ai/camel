@@ -239,3 +239,47 @@ async def test_verify_with_float_tolerance(
         ), f"Expected failure, got {result}"
 
     await verifier.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_python_verifier_timeout_kills_process_tree_and_removes_tmp(
+    tmp_path,
+):
+    r"""Timed-out verification kills process group and removes temp file."""
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+
+    script = (
+        "import os, subprocess, sys, time\n"
+        f"pid_dir = {str(pid_dir)!r}\n"
+        "open(os.path.join(pid_dir, str(os.getpid())), 'w').close()\n"
+        "open(os.path.join(pid_dir, 'script_path.txt'), 'w').write(__file__)\n"
+        "child_code = (\n"
+        "    'import os, sys, time; '\n"
+        "    'p = os.path.join(sys.argv[1], str(os.getpid())); '\n"
+        "    'open(p, \"w\").close(); '\n"
+        "    'time.sleep(60)'\n"
+        ")\n"
+        "subprocess.Popen([sys.executable, '-c', child_code, pid_dir])\n"
+        "time.sleep(60)\n"
+    )
+
+    verifier = PythonVerifier(timeout=1.0, max_retries=1)
+    await verifier.setup(uv=True)
+    try:
+        result = await verifier.verify(solution=script, reference_answer=None)
+        assert result.status == VerificationOutcome.TIMEOUT
+    finally:
+        await verifier.cleanup()
+
+    script_record = pid_dir / "script_path.txt"
+    assert script_record.exists()
+    tmp_script_path = script_record.read_text().strip()
+    assert not os.path.exists(tmp_script_path)
+
+    pid_files = [p for p in pid_dir.iterdir() if p.name != "script_path.txt"]
+    assert len(pid_files) >= 1
+    for pid_file in pid_files:
+        pid = int(pid_file.name)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
