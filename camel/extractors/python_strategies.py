@@ -34,17 +34,18 @@ class BoxedStrategy(BaseExtractorStrategy):
             Optional[str]: Content inside \\boxed{} or \boxed{} if found, else
                 None.
         """
-        # Find the start of the boxed content
-        boxed_pattern = "\\boxed{"
-        single_backslash_boxed_pattern = "\boxed{"
+        # Find the start of the boxed content.
+        # JSON decoding turns `\boxed{` into `\x08oxed{` because `\b` is the
+        # JSON backspace escape; normalize it to `\boxed{` so extraction works
+        # at any position in the string.
+        boxed_pattern = r"\boxed{"
+        backspace_boxed_pattern = "\x08oxed{"
+        if backspace_boxed_pattern in text:
+            text = text.replace(backspace_boxed_pattern, boxed_pattern)
 
-        if (
-            boxed_pattern not in text
-            and single_backslash_boxed_pattern not in text
-        ):
+        if boxed_pattern not in text:
             logger.debug(
-                f"Patterns '{boxed_pattern}' or "
-                f"'{single_backslash_boxed_pattern}' not found in text: {text}"
+                f"Pattern '{boxed_pattern}' not found in text: {text}"
             )
             return None
 
