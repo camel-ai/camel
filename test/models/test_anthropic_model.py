@@ -1239,3 +1239,89 @@ async def test_arun_passes_output_config_tool_choice_and_extra_fields():
         ]
         == "{minLength: 3}"
     )
+
+
+def test_convert_openai_image_url_parts_to_anthropic_image_blocks():
+    model = AnthropicModel(
+        ModelType.CLAUDE_HAIKU_4_5,
+        api_key="dummy_api_key",
+    )
+    openai_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare these two images"},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,aGVsbG8=",
+                        "detail": "auto",
+                    },
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "https://example.com/cat.jpeg",
+                    },
+                },
+                "Trailing note",
+            ],
+        }
+    ]
+
+    _, converted = model._convert_openai_to_anthropic_messages(openai_messages)
+    assert len(converted) == 1
+    blocks = converted[0]["content"]
+    assert blocks[0] == {"type": "text", "text": "Compare these two images"}
+    assert blocks[1] == {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "aGVsbG8=",
+        },
+    }
+    assert blocks[2] == {
+        "type": "image",
+        "source": {
+            "type": "url",
+            "url": "https://example.com/cat.jpeg",
+        },
+    }
+    assert blocks[3] == {"type": "text", "text": "Trailing note"}
+
+
+def test_anthropic_model_run_with_base_message_image_list():
+    from PIL import Image
+
+    from camel.messages import BaseMessage
+
+    client = MagicMock()
+    client.messages.create.return_value = SimpleNamespace(
+        id="msg_img",
+        model="claude-haiku-4-5",
+        content=[SimpleNamespace(type="text", text="red square")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=10, output_tokens=3),
+    )
+    model = AnthropicModel(
+        ModelType.CLAUDE_HAIKU_4_5,
+        model_config_dict={"max_tokens": 64},
+        api_key="dummy_api_key",
+        client=client,
+    )
+    msg = BaseMessage.make_user_message(
+        "user",
+        "What is in this image?",
+        image_list=[Image.new("RGB", (4, 4), "red")],
+    )
+    model._run([msg.to_openai_user_message()])
+
+    sent_content = client.messages.create.call_args.kwargs["messages"][0][
+        "content"
+    ]
+    assert sent_content[0]["type"] == "text"
+    assert sent_content[1]["type"] == "image"
+    assert sent_content[1]["source"]["type"] == "base64"
+    assert sent_content[1]["source"]["media_type"] == "image/png"
+    assert len(sent_content[1]["source"]["data"]) > 0
