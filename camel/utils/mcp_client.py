@@ -753,11 +753,15 @@ class MCPClient:
                 raise e
 
             if not result.content or len(result.content) == 0:
+                if getattr(result, "isError", False):
+                    raise RuntimeError(
+                        f"MCP tool '{func_name}' returned an error."
+                    )
                 return "No data available for this request."
 
             # Handle different content types for every MCP content block.
             try:
-                return "\n".join(
+                rendered = "\n".join(
                     self._convert_mcp_content_to_string(content)
                     for content in result.content
                 )
@@ -769,6 +773,13 @@ class MCPClient:
                     f"Error processing content from MCP tool response: {e!s}"
                 )
                 raise e
+
+            if getattr(result, "isError", False):
+                raise RuntimeError(
+                    f"MCP tool '{func_name}' failed: {rendered}"
+                )
+
+            return rendered
 
         def adaptive_dynamic_function(**kwargs) -> str:
             r"""Adaptive function that works in both sync and async contexts.
