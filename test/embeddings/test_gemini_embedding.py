@@ -99,3 +99,13 @@ def test_get_output_dim():
 
     # Validate that get_output_dim returns the correct value
     assert embedding.get_output_dim() == 3072
+
+
+@patch.dict(os.environ, {"GEMINI_API_KEY": "fake_api_key"})
+def test_gemini_embedding_sets_x_goog_api_client_header():
+    from camel import __version__
+
+    embedding = GeminiEmbedding()
+    headers = embedding._client._api_client._http_options.headers
+    assert headers is not None
+    assert f"camel-ai/{__version__}" in headers["x-goog-api-client"]
