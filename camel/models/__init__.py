@@ -34,6 +34,7 @@ from .groq_model import GroqModel
 from .internlm_model import InternLMModel
 from .litellm_model import LiteLLMModel
 from .lmstudio_model import LMStudioModel
+from .lunomi_model import LunomiModel
 from .minimax_model import MinimaxModel
 from .mistral_model import MistralModel
 from .model_factory import ModelFactory
@@ -76,6 +77,7 @@ __all__ = [
     'AnthropicModel',
     'AtlasCloudModel',
     'AvianModel',
+    'LunomiModel',
     'AzureOpenAIModel',
     'BaseAudioModel',
     'BaseModelBackend',

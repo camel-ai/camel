@@ -565,6 +565,16 @@ class ModelType(UnifiedModelType, Enum):
     AVIAN_GLM_5 = "z-ai/glm-5"
     AVIAN_MINIMAX_M2_5 = "minimax/minimax-m2.5"
 
+    # Lunomi models
+    LUNOMI_DEEPSEEK_V4_1_FLASH_UNCENSORED = "deepseek-v4.1-flash-uncensored"
+    LUNOMI_DEEPSEEK_V4_1_FLASH_UNCENSORED_NOTHINK = (
+        "deepseek-v4.1-flash-uncensored-nothink"
+    )
+    LUNOMI_QWEN4_35B_A3B_UNCENSORED = "qwen4-35b-a3b-uncensored"
+    LUNOMI_QWEN4_35B_A3B_UNCENSORED_NOTHINK = (
+        "qwen4-35b-a3b-uncensored-nothink"
+    )
+
     # AtlasCloud models
     ATLASCLOUD_GPT_OSS_120B = "openai/gpt-oss-120b"
     ATLASCLOUD_GLM_4_7 = "zai-org/glm-4.7"
@@ -630,6 +640,7 @@ class ModelType(UnifiedModelType, Enum):
                 self.is_azure_openai,
                 self.is_novita,
                 self.is_avian,
+                self.is_lunomi,
                 self.is_xai,
             ]
         )
@@ -1287,6 +1298,16 @@ class ModelType(UnifiedModelType, Enum):
         }
 
     @property
+    def is_lunomi(self) -> bool:
+        r"""Returns whether this type of models is served by Lunomi."""
+        return self in {
+            ModelType.LUNOMI_DEEPSEEK_V4_1_FLASH_UNCENSORED,
+            ModelType.LUNOMI_DEEPSEEK_V4_1_FLASH_UNCENSORED_NOTHINK,
+            ModelType.LUNOMI_QWEN4_35B_A3B_UNCENSORED,
+            ModelType.LUNOMI_QWEN4_35B_A3B_UNCENSORED_NOTHINK,
+        }
+
+    @property
     def is_atlascloud(self) -> bool:
         r"""Returns whether this type of models is served by AtlasCloud."""
         return self in {
@@ -1744,6 +1765,10 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.GPT_4_1_NANO,
             ModelType.NOVITA_LLAMA_4_MAVERICK_17B,
             ModelType.AVIAN_MINIMAX_M2_5,
+            ModelType.LUNOMI_DEEPSEEK_V4_1_FLASH_UNCENSORED,
+            ModelType.LUNOMI_DEEPSEEK_V4_1_FLASH_UNCENSORED_NOTHINK,
+            ModelType.LUNOMI_QWEN4_35B_A3B_UNCENSORED,
+            ModelType.LUNOMI_QWEN4_35B_A3B_UNCENSORED_NOTHINK,
             ModelType.ORCAROUTER_GEMINI_3_FLASH_PREVIEW,
         }:
             return 1_048_576
@@ -2018,6 +2043,7 @@ class ModelPlatformType(Enum):
     CEREBRAS = "cerebras"
     FUNCTION_GEMMA = "function-gemma"
     AVIAN = "avian"
+    LUNOMI = "lunomi"
     ATLASCLOUD = "atlascloud"
     XAI = "xai"
 
@@ -2227,6 +2253,11 @@ class ModelPlatformType(Enum):
     def is_avian(self) -> bool:
         r"""Returns whether this platform is Avian."""
         return self is ModelPlatformType.AVIAN
+
+    @property
+    def is_lunomi(self) -> bool:
+        r"""Returns whether this platform is Lunomi."""
+        return self is ModelPlatformType.LUNOMI
 
     @property
     def is_atlascloud(self) -> bool:
