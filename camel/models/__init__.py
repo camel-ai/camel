@@ -22,6 +22,7 @@ from .aws_bedrock_model import AWSBedrockModel
 from .azure_openai_model import AzureOpenAIModel
 from .base_audio_model import BaseAudioModel
 from .base_model import BaseModelBackend
+from .bf16_model import BF16Model
 from .cerebras_model import CerebrasModel
 from .cohere_model import CohereModel
 from .cometapi_model import CometAPIModel
@@ -77,6 +78,7 @@ __all__ = [
     'AtlasCloudModel',
     'AvianModel',
     'AzureOpenAIModel',
+    'BF16Model',
     'BaseAudioModel',
     'BaseModelBackend',
     'CerebrasModel',
