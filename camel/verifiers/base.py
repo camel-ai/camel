@@ -197,7 +197,7 @@ class BaseVerifier(ABC):
             await self.setup()
 
         attempt = 0
-        start_time = time.time()
+        start_time = time.monotonic()
 
         while attempt < self._max_retries:
             # Extract verifiable part of the proposed solution,
@@ -215,7 +215,7 @@ class BaseVerifier(ABC):
                         status=VerificationOutcome.ERROR,
                         result="",
                         error_message="Failed to extract verifiable solution",
-                        duration=time.time() - start_time,
+                        duration=time.monotonic() - start_time,
                         metadata={"attempt": attempt},
                     )
                 logger.warning(
@@ -239,7 +239,7 @@ class BaseVerifier(ABC):
                     )
                 )
 
-                verification_result.duration = time.time() - start_time
+                verification_result.duration = time.monotonic() - start_time
                 verification_result.metadata["attempt"] = attempt + 1
                 return verification_result
 
@@ -251,7 +251,7 @@ class BaseVerifier(ABC):
                         result="",
                         error_message="Verification timed out "
                         "after all retries.",
-                        duration=time.time() - start_time,
+                        duration=time.monotonic() - start_time,
                         metadata={"attempt": attempt},
                     )
                 logger.warning(
@@ -266,7 +266,7 @@ class BaseVerifier(ABC):
                         status=VerificationOutcome.ERROR,
                         result="",
                         error_message=f"Verification failed: {e!s}",
-                        duration=time.time() - start_time,
+                        duration=time.monotonic() - start_time,
                         metadata={"attempt": attempt},
                     )
                 await asyncio.sleep(self._retry_delay)
@@ -275,7 +275,7 @@ class BaseVerifier(ABC):
             status=VerificationOutcome.ERROR,
             result="",
             error_message="Unexpected code path reached",
-            duration=time.time() - start_time,
+            duration=time.monotonic() - start_time,
             metadata={"attempt": attempt},
         )
 
@@ -353,13 +353,13 @@ class BaseVerifier(ABC):
         async def _verify_with_semaphore(
             solution: str, reference_answer: Optional[str]
         ) -> VerificationResult:
-            start_time = time.time()
+            start_time = time.monotonic()
             try:
                 async with semaphore:
                     verification_result = await self.verify(
                         solution, reference_answer
                     )
-                processing_time = time.time() - start_time
+                processing_time = time.monotonic() - start_time
                 success = (
                     verification_result.status == VerificationOutcome.SUCCESS
                 )
@@ -368,7 +368,7 @@ class BaseVerifier(ABC):
                 )
                 return verification_result
             except Exception as e:
-                processing_time = time.time() - start_time
+                processing_time = time.monotonic() - start_time
                 self._batch_processor.adjust_batch_size(False, processing_time)
                 logger.error(f"Verification failed: {e!s}", exc_info=True)
                 return VerificationResult(
