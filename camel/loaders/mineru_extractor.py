@@ -198,9 +198,9 @@ class MinerU:
             TimeoutError: If task exceeds specified timeout duration.
             RuntimeError: If task fails or encounters processing error.
         """
-        start_time = time.time()
+        start_time = time.monotonic()
         while True:
-            if time.time() - start_time > timeout:
+            if time.monotonic() - start_time > timeout:
                 raise TimeoutError(
                     f"Task {task_id} timed out after {timeout}s"
                 )
