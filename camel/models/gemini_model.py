@@ -124,10 +124,10 @@ class GeminiModel(OpenAICompatibleModel):
             "https://generativelanguage.googleapis.com/v1beta/openai/",
         )
         timeout = timeout or float(os.environ.get("MODEL_TIMEOUT", 180))
-        kwargs["default_headers"] = {
-            "x-goog-api-client": f"camel-ai/{__version__}",
-            **(kwargs.get("default_headers") or {}),
-        }
+        headers = dict(kwargs.get("default_headers") or {})
+        if not any(name.lower() == "x-goog-api-client" for name in headers):
+            headers["x-goog-api-client"] = f"camel-ai/{__version__}"
+        kwargs["default_headers"] = headers
         super().__init__(
             model_type=model_type,
             model_config_dict=model_config_dict,
