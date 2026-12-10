@@ -11,11 +11,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
+import os
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 from camel.interpreters import InterpreterError, SubprocessInterpreter
+from camel.interpreters.subprocess_interpreter import _terminate_process_tree
 
 
 @pytest.fixture
@@ -162,3 +166,69 @@ def test_execute_command_require_confirm(subprocess_interpreter, monkeypatch):
     stdout, stderr = subprocess_interpreter.execute_command("echo Hello")
     assert "Hello" in stdout
     assert stderr == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX-only")
+def test_execute_command_timeout_terminates_descendants(tmp_path):
+    """A timed-out command must not leave descendant processes behind.
+
+    The child spawns a grandchild that touches a marker file after a delay.
+    With a short execution timeout the whole process group should be killed,
+    so the marker must never appear and the call must return promptly.
+    """
+    marker = tmp_path / "survived"
+    interpreter = SubprocessInterpreter(
+        require_confirm=False,
+        execution_timeout=1,
+    )
+    command = f"( sleep 3; touch {marker} ) & sleep 30"
+
+    start = time.monotonic()
+    with pytest.raises(InterpreterError, match="timed out"):
+        interpreter.execute_command(command)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 5, f"timeout took too long: {elapsed:.1f}s"
+    # Wait past the grandchild's scheduled write; it must not survive.
+    time.sleep(3.5)
+    assert not marker.exists(), "descendant process survived the timeout"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX-only")
+def test_run_file_timeout_does_not_hang_on_descendants(tmp_path):
+    """run_file must reap a timed-out process tree instead of blocking on
+    pipes that a surviving descendant keeps open."""
+    marker = tmp_path / "survived"
+    script = tmp_path / "spawn.py"
+    script.write_text(
+        "import subprocess, sys\n"
+        f"subprocess.Popen(['sleep', '3', '&&', 'touch', r'{marker}'])\n"
+        "import time; time.sleep(30)\n"
+    )
+    interpreter = SubprocessInterpreter(
+        require_confirm=False,
+        execution_timeout=1,
+    )
+
+    start = time.monotonic()
+    result = interpreter.run_file(script, "python")
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 5, f"run_file timeout took too long: {elapsed:.1f}s"
+    assert "timed out" in result
+    time.sleep(3.5)
+    assert not marker.exists(), "descendant process survived the timeout"
+
+
+def test_terminate_process_tree_noop_on_finished_process():
+    """Terminating an already-finished process must be a safe no-op."""
+    proc = subprocess.Popen(
+        ["python", "-c", "pass"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc.communicate(timeout=10)
+    assert proc.poll() is not None
+    _terminate_process_tree(proc)  # must not raise
+    assert proc.poll() is not None

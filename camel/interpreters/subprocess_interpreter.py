@@ -13,6 +13,7 @@
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,39 @@ from camel.interpreters.interpreter_error import InterpreterError
 from camel.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen, timeout: float = 5
+) -> None:
+    r"""Terminate ``proc`` and any descendants it spawned, then reap it.
+
+    On POSIX the child is launched in its own session so every descendant
+    shares its process group; signalling the group reaches children that
+    ``proc.kill()`` alone would leave running (and holding inherited pipes
+    open). On Windows there is no ``killpg``, so we fall back to killing the
+    direct child. The bounded ``communicate`` reaps the child and closes the
+    pipes without blocking forever on a stubborn descendant.
+    """
+    if proc.poll() is not None:
+        return
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 class SubprocessInterpreter(BaseInterpreter):
@@ -213,12 +247,16 @@ class SubprocessInterpreter(BaseInterpreter):
                 text=True,
                 env=env,
                 shell=False,  # Never use shell=True for security
+                start_new_session=(os.name != "nt"),
             )
             # Add timeout to prevent hanging processes
             stdout, stderr = proc.communicate(timeout=self.execution_timeout)
             return_code = proc.returncode
         except subprocess.TimeoutExpired:
-            proc.kill()
+            # Kill the whole process group, not just the direct child: a
+            # descendant holding the inherited pipes open would otherwise
+            # stall communicate() well past execution_timeout.
+            _terminate_process_tree(proc)
             stdout, stderr = proc.communicate()
             return_code = proc.returncode
             timeout_msg = (
@@ -473,10 +511,19 @@ class SubprocessInterpreter(BaseInterpreter):
                 text=True,
                 env=env,
                 shell=True,  # Use shell=True for command execution
+                start_new_session=(os.name != "nt"),
             )
             # Add timeout to prevent hanging processes
             stdout, stderr = proc.communicate(timeout=self.execution_timeout)
 
             return stdout, stderr
+        except subprocess.TimeoutExpired:
+            # A timeout must tear down the shell and every descendant it
+            # spawned; otherwise they keep running after we raise.
+            _terminate_process_tree(proc)
+            raise InterpreterError(
+                f"Error executing command: process timed out after "
+                f"{self.execution_timeout} seconds and was terminated."
+            )
         except Exception as e:
             raise InterpreterError(f"Error executing command: {e}")
