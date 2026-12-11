@@ -615,7 +615,7 @@ def _function_tool():
 
 
 def test_gpt_6_luna_defaults_reasoning_effort_none_with_tools():
-    """camel-ai/camel#4542: GPT-6 Luna supports function calling on Chat
+    r"""camel-ai/camel#4542: GPT-6 Luna supports function calling on Chat
     Completions only with reasoning_effort set to "none", so a tool-using
     request on the default model must send it by default."""
     with patch("camel.models.openai_model.OpenAI") as mock_openai:
@@ -634,7 +634,7 @@ def test_gpt_6_luna_defaults_reasoning_effort_none_with_tools():
 
 
 def test_gpt_6_luna_no_reasoning_effort_without_tools():
-    """Without tools there is nothing to force: no reasoning_effort is
+    r"""Without tools there is nothing to force: no reasoning_effort is
     sent, so the model's default (medium) effort applies."""
     with patch("camel.models.openai_model.OpenAI") as mock_openai:
         mock_client = MagicMock()
@@ -649,7 +649,7 @@ def test_gpt_6_luna_no_reasoning_effort_without_tools():
 
 
 def test_gpt_6_luna_keeps_explicit_reasoning_effort():
-    """An explicitly configured reasoning_effort is never overridden."""
+    r"""An explicitly configured reasoning_effort is never overridden."""
     with patch("camel.models.openai_model.OpenAI") as mock_openai:
         mock_client = MagicMock()
         mock_openai.return_value = mock_client
@@ -670,7 +670,7 @@ def test_gpt_6_luna_keeps_explicit_reasoning_effort():
 
 
 def test_gpt_6_luna_responses_mode_no_reasoning_effort_default():
-    """The Responses API supports function calling at any reasoning
+    r"""The Responses API supports function calling at any reasoning
     effort, so the "none" default must not leak into that path."""
     with patch("camel.models.openai_model.OpenAI") as mock_openai:
         mock_client = MagicMock()
@@ -701,3 +701,145 @@ def test_gpt_6_luna_responses_mode_no_reasoning_effort_default():
 
         call_kwargs = mock_client.responses.create.call_args.kwargs
         assert "reasoning_effort" not in call_kwargs
+
+
+def test_gpt_6_luna_config_tools_and_none_reasoning_effort():
+    r"""Passing tools and reasoning_effort=None via model_config_dict still
+    defaults reasoning_effort to 'none' on Chat Completions."""
+    with patch("camel.models.openai_model.OpenAI") as mock_openai:
+        mock_client = MagicMock()
+        mock_openai.return_value = mock_client
+        _mock_chat_completion_response(mock_client)
+
+        model = OpenAIModel(
+            model_type=ModelType.GPT_6_LUNA,
+            model_config_dict={
+                "tools": [_function_tool()],
+                "reasoning_effort": None,
+            },
+        )
+        model.run([{"role": "user", "content": "Hello"}])
+
+        call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert call_kwargs["reasoning_effort"] == "none"
+
+
+def test_gpt_6_luna_parse_paths_default_reasoning_effort_none_with_tools():
+    r"""All Chat Completions structured-output parse/stream paths default
+    reasoning_effort to 'none' when tools are provided."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    class SampleSchema(BaseModel):
+        city: str
+
+    with (
+        patch("camel.models.openai_model.OpenAI") as mock_openai,
+        patch("camel.models.openai_model.AsyncOpenAI") as mock_async_openai,
+    ):
+        mock_client = MagicMock()
+        mock_async_client = MagicMock()
+        mock_openai.return_value = mock_client
+        mock_async_openai.return_value = mock_async_client
+
+        mock_parsed_resp = MagicMock()
+        mock_parsed_resp.id = "parse-1"
+        mock_parsed_resp.choices = [MagicMock()]
+        mock_parsed_resp.choices[0].message.content = '{"city": "NYC"}'
+        mock_parsed_resp.choices[0].finish_reason = "stop"
+        mock_parsed_resp.usage = MagicMock(
+            prompt_tokens=1, completion_tokens=1, total_tokens=2
+        )
+
+        mock_client.beta.chat.completions.parse.return_value = mock_parsed_resp
+        mock_async_client.beta.chat.completions.parse = AsyncMock(
+            return_value=mock_parsed_resp
+        )
+
+        sync_stream_cm = MagicMock()
+        sync_stream_cm.__enter__.return_value = iter([])
+        mock_client.beta.chat.completions.stream.return_value = sync_stream_cm
+
+        async def _empty_async_iter():
+            if False:
+                yield None
+
+        async_stream_cm = MagicMock()
+        async_stream_cm.__aenter__ = AsyncMock(
+            return_value=_empty_async_iter()
+        )
+        async_stream_cm.__aexit__ = AsyncMock(return_value=False)
+        mock_async_client.beta.chat.completions.stream.return_value = (
+            async_stream_cm
+        )
+
+        # Sync & async parse
+        model = OpenAIModel(model_type=ModelType.GPT_6_LUNA)
+        model.run(
+            [{"role": "user", "content": "Hello"}],
+            response_format=SampleSchema,
+            tools=[_function_tool()],
+        )
+        assert (
+            mock_client.beta.chat.completions.parse.call_args.kwargs[
+                "reasoning_effort"
+            ]
+            == "none"
+        )
+
+        asyncio.run(
+            model.arun(
+                [{"role": "user", "content": "Hello"}],
+                response_format=SampleSchema,
+                tools=[_function_tool()],
+            )
+        )
+        assert (
+            mock_async_client.beta.chat.completions.parse.call_args.kwargs[
+                "reasoning_effort"
+            ]
+            == "none"
+        )
+
+        # Sync & async stream parse
+        stream_model = OpenAIModel(
+            model_type=ModelType.GPT_6_LUNA,
+            model_config_dict={"stream": True},
+        )
+        stream_model.run(
+            [{"role": "user", "content": "Hello"}],
+            response_format=SampleSchema,
+            tools=[_function_tool()],
+        )
+        assert (
+            mock_client.beta.chat.completions.stream.call_args.kwargs[
+                "reasoning_effort"
+            ]
+            == "none"
+        )
+
+        asyncio.run(
+            stream_model.arun(
+                [{"role": "user", "content": "Hello"}],
+                response_format=SampleSchema,
+                tools=[_function_tool()],
+            )
+        )
+        assert (
+            mock_async_client.beta.chat.completions.stream.call_args.kwargs[
+                "reasoning_effort"
+            ]
+            == "none"
+        )
+
+
+def test_gpt_6_luna_token_counter_uses_o200k_base():
+    r"""OpenAITokenCounter supports GPT-6 Luna and uses o200k_base."""
+    counter = OpenAITokenCounter(ModelType.GPT_6_LUNA)
+    assert counter.encoding.name == "o200k_base"
+    assert (
+        counter.count_tokens_from_messages(
+            [{"role": "user", "content": "Hello"}]
+        )
+        > 0
+    )

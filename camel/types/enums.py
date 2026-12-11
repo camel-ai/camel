@@ -1666,7 +1666,6 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.O3_PRO,
             ModelType.CLAUDE_3_7_SONNET,
             ModelType.CLAUDE_SONNET_4_5,
-            ModelType.CLAUDE_SONNET_5_5,
             ModelType.CLAUDE_OPUS_4_5,
             ModelType.CLAUDE_OPUS_4_6,
             ModelType.CLAUDE_SONNET_4,
@@ -1748,15 +1747,19 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.GPT_4_1,
             ModelType.GPT_4_1_MINI,
             ModelType.GPT_4_1_NANO,
-            ModelType.GPT_6_LUNA,
             ModelType.NOVITA_LLAMA_4_MAVERICK_17B,
             ModelType.AVIAN_MINIMAX_M2_5,
             ModelType.ORCAROUTER_GEMINI_3_FLASH_PREVIEW,
         }:
             return 1_048_576
         elif self in {
+            ModelType.GPT_6_LUNA,
+        }:
+            return 1_050_000
+        elif self in {
             ModelType.QWEN_3_CODER_PLUS,
             ModelType.CLAUDE_SONNET_4_6,
+            ModelType.CLAUDE_SONNET_5_5,
             ModelType.CLAUDE_OPUS_4_7,
             ModelType.CLAUDE_OPUS_4_8,
             ModelType.CLAUDE_FABLE_5,
