@@ -107,7 +107,10 @@ def test_scrimmage_requires_api_key(monkeypatch):
 @patch(
     "camel.toolkits.battle_training_toolkit.requests.post",
     return_value=_mock_response(
-        {"match_id": "m_xyz", "url": "https://battle.training/watch?match=m_xyz"}
+        {
+            "match_id": "m_xyz",
+            "url": "https://battle.training/watch?match=m_xyz",
+        }
     ),
 )
 def test_run_scrimmage(mock_post):
