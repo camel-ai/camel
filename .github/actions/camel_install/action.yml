@@ -9,6 +9,7 @@ runs:
   using: "composite"
   steps:
     - name: Set up Python
+      id: setup-python
       uses: actions/setup-python@v3
       with:
         python-version: '${{ inputs.python-version }}'
@@ -21,7 +22,7 @@ runs:
       name: Restore caches for the virtual environment based on uv.lock
       with:
         path: ./.venv
-        key: venv-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+        key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
     - name: Validate cached virtual environment
       id: validate-venv
       if: steps.cache-restore.outputs.cache-hit == 'true'
@@ -49,4 +50,4 @@ runs:
       if: github.ref == 'refs/heads/master' && (steps.cache-restore.outputs.cache-hit != 'true' || steps.validate-venv.outputs.cache-valid == 'false')
       with:
         path: ./.venv
-        key: venv-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+        key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}
