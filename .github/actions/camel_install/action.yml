@@ -46,7 +46,7 @@ runs:
       shell: bash
     - uses: actions/cache/save@v3
       name: Save caches based on uv.lock
-      if: steps.cache-restore.outputs.cache-hit != 'true' || steps.validate-venv.outputs.cache-valid == 'false'
+      if: github.ref == 'refs/heads/master' && (steps.cache-restore.outputs.cache-hit != 'true' || steps.validate-venv.outputs.cache-valid == 'false')
       with:
         path: ./.venv
         key: venv-${{ hashFiles('uv.lock', 'pyproject.toml') }}
