@@ -184,6 +184,19 @@ class ModelType(UnifiedModelType, Enum):
     ORCAROUTER_GEMINI_3_FLASH_PREVIEW = "google/gemini-3-flash-preview"
     ORCAROUTER_GROK_4_3 = "grok/grok-4.3"
 
+    # bf16.ai 1M-context uncensored models & smart router
+    BF16_AUTO = "bf16/auto"
+    BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED = (
+        "deepseek/deepseek-v4.1-flash-uncensored"
+    )
+    BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED_FAST = (
+        "deepseek/deepseek-v4.1-flash-uncensored-fast"
+    )
+    BF16_GLM_5_3_FLASH_UNCENSORED = "zai-org/glm-5.3-flash-uncensored"
+    BF16_GLM_5_3_UNCENSORED = "zai-org/glm-5.3-uncensored"
+    BF16_KIMI_K3_1_PRO_UNCENSORED = "moonshotai/kimi-k3.1-pro-uncensored"
+    BF16_QWEN4_35B_A3B_UNCENSORED = "qwen/qwen4-35b-a3b-uncensored"
+
     # LMStudio models
     LMSTUDIO_GEMMA_3_1B = "gemma-3-1b"
     LMSTUDIO_GEMMA_3_4B = "gemma-3-4b"
@@ -620,6 +633,7 @@ class ModelType(UnifiedModelType, Enum):
                 self.is_cerebras,
                 self.is_openrouter,
                 self.is_orcarouter,
+                self.is_bf16,
                 self.is_lmstudio,
                 self.is_sglang,
                 self.is_moonshot,
@@ -873,6 +887,19 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.ORCAROUTER_CLAUDE_OPUS_4_7,
             ModelType.ORCAROUTER_GEMINI_3_FLASH_PREVIEW,
             ModelType.ORCAROUTER_GROK_4_3,
+        }
+
+    @property
+    def is_bf16(self) -> bool:
+        r"""Returns whether this type of models is served by bf16.ai."""
+        return self in {
+            ModelType.BF16_AUTO,
+            ModelType.BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED,
+            ModelType.BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED_FAST,
+            ModelType.BF16_GLM_5_3_FLASH_UNCENSORED,
+            ModelType.BF16_GLM_5_3_UNCENSORED,
+            ModelType.BF16_KIMI_K3_1_PRO_UNCENSORED,
+            ModelType.BF16_QWEN4_35B_A3B_UNCENSORED,
         }
 
     @property
@@ -1745,6 +1772,13 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.NOVITA_LLAMA_4_MAVERICK_17B,
             ModelType.AVIAN_MINIMAX_M2_5,
             ModelType.ORCAROUTER_GEMINI_3_FLASH_PREVIEW,
+            ModelType.BF16_AUTO,
+            ModelType.BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED,
+            ModelType.BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED_FAST,
+            ModelType.BF16_GLM_5_3_FLASH_UNCENSORED,
+            ModelType.BF16_GLM_5_3_UNCENSORED,
+            ModelType.BF16_KIMI_K3_1_PRO_UNCENSORED,
+            ModelType.BF16_QWEN4_35B_A3B_UNCENSORED,
         }:
             return 1_048_576
         elif self in {
@@ -1982,6 +2016,7 @@ class ModelPlatformType(Enum):
     COMETAPI = "cometapi"
     OPENROUTER = "openrouter"
     ORCAROUTER = "orcarouter"
+    BF16 = "bf16"
     OLLAMA = "ollama"
     LITELLM = "litellm"
     LMSTUDIO = "lmstudio"
@@ -2066,6 +2101,11 @@ class ModelPlatformType(Enum):
     def is_orcarouter(self) -> bool:
         r"""Returns whether this platform is orcarouter."""
         return self is ModelPlatformType.ORCAROUTER
+
+    @property
+    def is_bf16(self) -> bool:
+        r"""Returns whether this platform is bf16."""
+        return self is ModelPlatformType.BF16
 
     @property
     def is_lmstudio(self) -> bool:
