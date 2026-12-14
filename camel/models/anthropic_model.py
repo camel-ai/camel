@@ -454,9 +454,13 @@ class AnthropicModel(BaseModelBackend):
                         MessageParam(role="user", content=content)
                     )
                 elif isinstance(content, list):
-                    # Handle multimodal content
+                    # Convert OpenAI multimodal blocks to Anthropic blocks
+                    converted_parts = [
+                        self._convert_openai_user_content_part(part)
+                        for part in content
+                    ]
                     anthropic_messages.append(
-                        MessageParam(role="user", content=content)
+                        MessageParam(role="user", content=converted_parts)  # type: ignore[typeddict-item]
                     )
             elif role == "assistant":
                 # Convert assistant message
@@ -540,6 +544,41 @@ class AnthropicModel(BaseModelBackend):
                 )
 
         return system_message, anthropic_messages  # type: ignore[return-value]
+
+    @staticmethod
+    def _convert_openai_user_content_part(part: Any) -> Any:
+        r"""Convert a single OpenAI user content part into Anthropic format."""
+        if isinstance(part, str):
+            return {"type": "text", "text": part}
+        if not isinstance(part, dict):
+            return part
+        if part.get("type") != "image_url":
+            return part
+
+        image_url_obj = part.get("image_url")
+        url = (
+            image_url_obj.get("url", "")
+            if isinstance(image_url_obj, dict)
+            else str(image_url_obj or "")
+        )
+        if url.startswith("data:") and ";base64," in url:
+            header, b64_data = url.split(";base64,", 1)
+            media_type = header[len("data:") :] or "image/png"
+            return {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": b64_data,
+                },
+            }
+        return {
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": url,
+            },
+        }
 
     @staticmethod
     def _extract_usage(usage_obj: Any) -> Dict[str, Any]:
