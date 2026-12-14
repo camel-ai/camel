@@ -40,6 +40,7 @@ from .google_scholar_toolkit import GoogleScholarToolkit
 from .google_calendar_toolkit import GoogleCalendarToolkit
 from .gmail_toolkit import GmailToolkit
 from .arxiv_toolkit import ArxivToolkit
+from .battle_training_toolkit import BattleTrainingToolkit
 from .slack_toolkit import SlackToolkit
 from .whatsapp_toolkit import WhatsAppToolkit
 from .plivo_toolkit import PlivoToolkit
@@ -144,6 +145,7 @@ __all__ = [
     'GmailToolkit',
     'NotionToolkit',
     'ArxivToolkit',
+    'BattleTrainingToolkit',
     'HumanToolkit',
     'VideoDownloaderToolkit',
     'StripeToolkit',
