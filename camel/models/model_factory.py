@@ -36,6 +36,7 @@ from camel.models.groq_model import GroqModel
 from camel.models.internlm_model import InternLMModel
 from camel.models.litellm_model import LiteLLMModel
 from camel.models.lmstudio_model import LMStudioModel
+from camel.models.lunomi_model import LunomiModel
 from camel.models.minimax_model import MinimaxModel
 from camel.models.mistral_model import MistralModel
 from camel.models.modelscope_model import ModelScopeModel
@@ -123,6 +124,7 @@ class ModelFactory:
         ModelPlatformType.CRYNUX: CrynuxModel,
         ModelPlatformType.AIHUBMIX: AihubMixModel,
         ModelPlatformType.AVIAN: AvianModel,
+        ModelPlatformType.LUNOMI: LunomiModel,
         ModelPlatformType.FUNCTION_GEMMA: FunctionGemmaModel,
         ModelPlatformType.XAI: XAIModel,
     }
