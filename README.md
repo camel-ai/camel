@@ -591,17 +591,20 @@ The source code is licensed under Apache 2.0.
 
 ## Citation
 ```
-@inproceedings{li2023camel,
-  title={CAMEL: Communicative Agents for "Mind" Exploration of Large Language Model Society},
-  author={Li, Guohao and Hammoud, Hasan Abed Al Kader and Itani, Hani and Khizbullin, Dmitrii and Ghanem, Bernard},
-  booktitle={Thirty-seventh Conference on Neural Information Processing Systems},
-  year={2023}
+@misc{org2026camelframeworkcomprehensiveframework,
+      title={{CAMEL} Framework: A Comprehensive Framework for Scaling Agent Systems and Applications},
+      author={{CAMEL-AI.org} and Guohao Li and Wendong Fan and Ziyi Yang and Aznaur Aliev and Ahmed Awelkair and Canyu Chen and Hongyi Chen and Junting Chen and Linyao Chen and Zikang Chen and Ziqi Chen and Lixue Cheng and Zifeng Ding and Yiqun Duan and Peilin Feng and Hejia Geng and Hasan Abed Al Kader Hammoud and Rui Han and Hesam Sheikh Hassani and Yuan He and Bonian Hu and Xianglong Hu and Shengsong Huang and Hani Itani and Xiaotian Jin and Neil Johnson and Shiyang Lai and Wenxuan Li and Yue Li and Yihan Lin and Yuzhe Lin and Lihua Liu and Yuzhen Mao and Rishabh and Jino Rohit and Yachao Shang and Parth Sharma and Qijia Shen and Xiangyu Shi and Yunmeng Shu and Ishneet Sukhvinder Singh and Zhilong Song and Tao Sun and Tanuj Taneja and Maoquan Wang and Yifeng Wang and Keli Wen and Bowei Xia and Chengxing Xie and Yao Xie and Yuqin Xie and Yujie Xiong and Huihui Xu and Tianqi Xu and Anjie Yang and Qianshuo Ye and Ziyu Ye and Lei Zhang and Puzhen Zhang and Qizheng Zhang and Tong Zhang and Wenjun Zhang and Yuwen Ebony Zhang and Zaibin Zhang and Zecheng Zhang and Zeyu Zhang and Yue Zhao and Yunfei Zhao and Waleed Alzarooni and Chios Chen and Liheng Chen and Sixiang Chen and Sizhou Chen and Lawrence Leroy Tze Yao Chieng and Wuzhenhan Dai and Tianyu Fu and Xin Guo and Zhaoyang Han and Jonathan Hedley and Enhao Huang and Siqi Huang and Xingyue Huang and Zhiqi Huang and Xiangru Jian and Shufan Jiang and Can Jin and Xuanfa Jin and Komal Kumar and Yueming Lai and Yutao Lai and Huatao Li and Hao Liang and Kevin Qinghong Lin and Tengxuan Liu and Zhuohan Long and Samuele Marro and Wei Pang and Kanglu Pei and Siyuan Qian and Rushi Qiang and Sisi Qu and Qiushi Sun and Ziyan Wang and Zhenhao Wong and Minghao Wu and Mingyan Wu and Qingpo Wuwu and Zhiheng Xi and Xiaofei Xie and Guochen Yan and Yingxuan Yang and Yuhang Yao and Rui Ye and Zhenfei Yin and Jialin Yu and Jiongchi Yu and Sukwon Yun and Boer Zhang and Guibin Zhang and Hejia Zhang and Junming Zhang and Kevin Zhang and Liwen Zhang and Xinnan Zhang and Zhiyu Zhao and Dongzhuoran Zhou and Heng Zhou and Yang Zhou and Yuqicheng Zhu and Zeyu Zhu and Boualem Benatallah and Abdelhamid Bouchachia and Josep Carmona and Siheng Chen and Tianlong Chen and Hisham Cholakkal and Yali Du and James Evans and Yi R. Fung and Tao Gui and Xi He and Ivan Laptev and Yiming Li and Francesco Pinto and Fabio Pizzati and Chen Qian and Kui Ren and Qibing Ren and Christian Schroeder and Mike Zheng Shou and Dacheng Tao and Athanasios V. Vasilakos and Benyou Wang and Yu Wang and Zhongyu Wei and Mengyue Yang and Zhaohui Yang and Chao Zhang and Shanghang Zhang and Weinan Zhang and Wentao Zhang and Liang Zheng and M. Tamer {\"O}zsu and Bernard Ghanem and Philip Torr},
+      year={2026},
+      eprint={2612.18082},
+      archivePrefix={arXiv},
+      primaryClass={cs.CL},
+      url={https://arxiv.org/abs/2612.18082},
 }
 ```
 
 Here is an example of how to cite our work:
 ```
-We use the CAMEL framework \cite{li2023camel} to develop the agents used in our experiments.
+We use the CAMEL framework \cite{org2026camelframeworkcomprehensiveframework} to develop the agents used in our experiments.
 ```
 
 ## Community & Contact
