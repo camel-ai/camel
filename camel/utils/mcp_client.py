@@ -675,8 +675,18 @@ class MCPClient:
             if hasattr(content, "url") and content.url:
                 return f"Image available at: {content.url}"
             return "Image content received (data URI not shown)"
-        elif content.type == "embedded_resource":
-            # Return resource information if available
+        elif content.type in ("resource", "embedded_resource"):
+            resource = getattr(content, "resource", None)
+            if resource is not None:
+                text = getattr(resource, "text", None)
+                if text is not None:
+                    return str(text)
+                uri = getattr(resource, "uri", None)
+                mime_type = getattr(resource, "mimeType", None)
+                if uri and mime_type:
+                    return f"Embedded resource {uri} ({mime_type})"
+                if uri:
+                    return f"Embedded resource {uri}"
             if hasattr(content, "name") and content.name:
                 return f"Embedded resource: {content.name}"
             return "Embedded resource received"
