@@ -75,7 +75,7 @@ class CodeExecutionToolkit(BaseToolkit):
         self.verbose = verbose
         self.unsafe_mode = unsafe_mode
         self.import_white_list = import_white_list or list()
-        host_execution_sandboxes = {"internal_python", "subprocess"}
+        host_execution_sandboxes = {"internal_python", "jupyter", "subprocess"}
         resolved_require_confirm = (
             sandbox in host_execution_sandboxes
             if require_confirm is None
