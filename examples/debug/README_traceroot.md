@@ -53,8 +53,10 @@ siblings under the agent. A tool that raises an exception is marked
 `ERROR` even if the agent recovers. A timed-out step is marked `ERROR`
 without a final answer.
 
-Use sample data. Tool arguments and results appear in the trace, so keep
-credentials out of prompts and tool payloads.
+With `mask_tool_output=True`, CAMEL hides tool results and replaces
+failure details with `Tool execution failed` in the tool span and the
+next model request. Tool arguments remain visible. Use sample data and
+keep credentials out of prompts and tool payloads.
 
 Expand **ChatAgent.step** to compare the tool result with the final answer.
 The example checks that both equal `224102`.

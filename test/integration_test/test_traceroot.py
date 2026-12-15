@@ -191,6 +191,10 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
         receipt = Receipt(label="public", secret=SecretStr("private-key"))
         return {"items": [receipt]} if nested else receipt
 
+    def fail_receipt() -> None:
+        r"""Simulate a tool whose exception contains sensitive details."""
+        raise RuntimeError("private-key")
+
     # Exercise both tool failure branches and recovery in a timed step.
     for request, masked, output in [
         (_completion(tool="get_receipt", nested=False), False, "public"),
@@ -198,13 +202,16 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
         (_completion(tool="get_receipt", nested=False), True, "masked"),
         (_completion(tool="get_receipt"), False, "Tool execution failed"),
         (_completion(tool="missing"), False, "Tool execution failed"),
+        (_completion(tool="fail_receipt"), True, "Tool execution failed"),
+        (_completion(tool="missing"), True, "Tool execution failed"),
     ]:
         exporter.clear()
         with (
             patch(
                 "httpx.HTTPTransport.handle_request",
                 side_effect=[request, _completion("Done")],
-            ),
+            ) as transport,
+            patch("camel.agents.chat_agent.logger.warning") as warning,
             patch(
                 "camel.models.openai_model.OpenAITokenCounter",
                 return_value=StubTokenCounter(),
@@ -213,11 +220,12 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
         ):
             worker = ChatAgent(
                 model=(ModelPlatformType.OPENAI, ModelType.GPT_5_4_MINI),
-                tools=[get_receipt],
+                tools=[get_receipt, fail_receipt],
                 mask_tool_output=masked,
                 step_timeout=5,
             )
-            assert worker.step("Check receipt").msgs[0].content == "Done"
+            response = worker.step("Check receipt")
+            assert response.msgs[0].content == "Done"
         traceroot.flush()
         spans = exporter.get_finished_spans()
         _, tool, _, child, parent = spans
@@ -230,6 +238,16 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
         assert (tool.status.status_code == trace.StatusCode.ERROR) == (
             output == "Tool execution failed"
         )
+        if output == "Tool execution failed":
+            result = response.info["tool_calls"][0].result
+            payload = json.loads(transport.call_args.args[0].content)
+            assert payload["messages"][-1]["content"] == result
+            if masked:
+                assert result == output
+                assert tool.attributes["traceroot.span.output"] == output
+            else:
+                assert result.startswith("Tool execution failed: ")
+            assert "private-key" not in str(warning.call_args_list)
 
     # Force the waiting caller to time out without relying on sleeps.
     exporter.clear()

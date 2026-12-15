@@ -4187,8 +4187,6 @@ class ChatAgent(BaseAgent):
 
         if tool is None:
             error_msg = f"Tool '{func_name}' not found in registered tools"
-            result = f"Tool execution failed: {error_msg}"
-            logger.warning(error_msg)
         else:
             try:
                 raw_result = tool(**args)
@@ -4203,10 +4201,14 @@ class ChatAgent(BaseAgent):
                 else:
                     result = raw_result
             except Exception as e:
-                # Capture the error message to prevent framework crash
                 error_msg = f"Error executing tool '{func_name}': {e!s}"
-                result = f"Tool execution failed: {error_msg}"
-                logger.warning(f"{error_msg} with result: {result}")
+
+        if error_msg is not None:
+            # Logs, the tool span and the next model request share this result.
+            result = "Tool execution failed"
+            if not self.mask_tool_output:
+                result += f": {error_msg}"
+            logger.warning(result)
 
         self._update_traceroot_span(
             output=result, tool_failed=error_msg is not None
