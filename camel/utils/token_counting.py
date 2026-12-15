@@ -66,7 +66,8 @@ def get_model_encoding(value_for_tiktoken: str):
             ModelType.O1.value,
             ModelType.O1_MINI.value,
             ModelType.O1_PREVIEW.value,
-        ]:
+            ModelType.GPT_6_LUNA.value,
+        ] or value_for_tiktoken.startswith("gpt-6"):
             encoding = tiktoken.get_encoding("o200k_base")
         else:
             logger.info("Model not found. Using cl100k_base encoding.")
@@ -137,6 +138,7 @@ class OpenAITokenCounter(BaseTokenCounter):
             ("gpt-3.5-turbo" in self.model)
             or ("gpt-4" in self.model)
             or ("gpt-5" in self.model)
+            or ("gpt-6" in self.model)
         ):
             self.tokens_per_message = 3
             self.tokens_per_name = 1

@@ -18,18 +18,18 @@ from camel.types import ModelPlatformType, ModelType
 
 # Method 1: Initialize the agent with just a string (model name)
 # This uses the default platform (OpenAI)
-agent_1 = ChatAgent("You are a helpful assistant.", model="gpt-4o-mini")
+agent_1 = ChatAgent("You are a helpful assistant.", model="gpt-6-luna")
 
 # Method 2: Initialize with just a `enum` for model type.
 agent_2 = ChatAgent(
     "You are a helpful assistant.",
-    model=ModelType.GPT_4O_MINI,
+    model=ModelType.GPT_6_LUNA,
 )
 
 # Method 3: Initialize the agent with a tuple (platform, model)
 agent_3 = ChatAgent(
     "You are a helpful assistant.",
-    model=("anthropic", "claude-sonnet-4-5"),
+    model=("anthropic", "claude-sonnet-5-5"),
 )
 
 # Method 4: Initialize the agent with a `tuple` of `enum`
@@ -44,19 +44,19 @@ agent_5 = ChatAgent("You are a helpful assistant.")
 # Method 6: Initialize with a pre-created model (original approach)
 model = ModelFactory.create(
     model_platform=ModelPlatformType.OPENAI,  # Using enum
-    model_type=ModelType.GPT_4O_MINI,  # Using enum
+    model_type=ModelType.GPT_6_LUNA,  # Using enum
 )
 agent_6 = ChatAgent("You are a helpful assistant.", model=model)
 
 # Method 7: Initialize with a pre-created model using strings
 model = ModelFactory.create(
     model_platform="openai",  # Using string
-    model_type="gpt-4o-mini",  # Using string
+    model_type="gpt-6-luna",  # Using string
 )
 agent_7 = ChatAgent("You are a helpful assistant.", model=model)
 
 
-# Test with a simple question with agent3(Anthropic, claude-sonnet-4-5)
+# Test with a simple question with agent3(Anthropic, claude-sonnet-5-5)
 user_msg = "Which model are you?"
 
 # Get the response from one of the agents
