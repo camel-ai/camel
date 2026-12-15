@@ -24,7 +24,7 @@ import httpx
 import pytest
 
 
-@pytest.mark.parametrize("case", ["compat", "sum", "tools"])
+@pytest.mark.parametrize("case", ["compat", "sum", "tools", "outcomes"])
 def test_traceroot(case: str) -> None:
     r"""Isolate import-time flags and OpenTelemetry's global provider."""
     if case != "compat":
@@ -176,7 +176,6 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
     from pydantic import BaseModel, SecretStr
 
     from camel.agents import ChatAgent
-    from camel.models import StubModel
     from camel.models.stub_model import StubTokenCounter
     from camel.types import ModelPlatformType, ModelType
 
@@ -249,8 +248,41 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
                 assert result.startswith("Tool execution failed: ")
             assert "private-key" not in str(warning.call_args_list)
 
+
+def _check_outcomes(exporter: "InMemorySpanExporter") -> None:
+    import traceroot  # type: ignore[import]
+    from opentelemetry import trace  # type: ignore[import]
+
+    from camel.agents import ChatAgent
+    from camel.models import StubModel
+    from camel.terminators import ResponseWordsTerminator
+    from camel.types import ChatCompletion, ModelType
+
+    traceroot.initialize()
+    limited = ChatAgent(model=StubModel(ModelType.STUB))
+    with patch.object(
+        limited.memory,
+        "get_context",
+        side_effect=RuntimeError("Context size exceeded", 1024),
+    ):
+        assert limited.step("Hello").terminated
+
+    # A normal terminator can stop the agent with several valid answers.
+    agent = ChatAgent(
+        model=StubModel(ModelType.STUB),
+        response_terminators=[ResponseWordsTerminator({"First": 1})],
+    )
+    reply = _completion("First").json()
+    second = _completion("Second").json()["choices"][0]
+    reply["choices"].append({**second, "index": 1})
+    with patch.object(
+        agent.model_backend, "run", return_value=ChatCompletion(**reply)
+    ):
+        response = agent.step("Give two answers")
+    assert response.terminated
+    assert [msg.content for msg in response.msgs] == ["First", "Second"]
+
     # Force the waiting caller to time out without relying on sleeps.
-    exporter.clear()
     nested = ChatAgent(model=StubModel(ModelType.STUB), step_timeout=5)
     with (
         patch("concurrent.futures.Future.result", side_effect=TimeoutError),
@@ -258,7 +290,16 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
     ):
         nested.step("Hello")
     traceroot.flush()
-    (timed_out,) = exporter.get_finished_spans()
+    exceeded, completed, timed_out = exporter.get_finished_spans()
+    assert exceeded.status.status_code == trace.StatusCode.ERROR
+    assert "traceroot.span.output" not in exceeded.attributes
+    metadata = json.loads(str(exceeded.attributes["traceroot.span.metadata"]))
+    assert metadata["termination_reasons"] == ["max_tokens_exceeded"]
+    assert completed.status.status_code != trace.StatusCode.ERROR
+    assert json.loads(str(completed.attributes["traceroot.span.output"])) == [
+        "First",
+        "Second",
+    ]
     assert timed_out.status.status_code == trace.StatusCode.ERROR
     assert "traceroot.span.output" not in timed_out.attributes
 
@@ -280,5 +321,7 @@ if __name__ == "__main__":
     ):
         if scenario == "tools":
             _check_tools(sink)
+        elif scenario == "outcomes":
+            _check_outcomes(sink)
         else:
             _check_example(sink)

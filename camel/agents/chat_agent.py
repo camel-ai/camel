@@ -1266,19 +1266,18 @@ class ChatAgent(BaseAgent):
             return str(result)
 
     def _update_traceroot_span(
-        self, *, tool_failed: bool = False, **fields: Any
+        self, *, error: Optional[str] = None, **fields: Any
     ) -> None:
         r"""Keep tracing failures from interrupting the agent."""
         if _update_span is None:
             return
         try:
-            if tool_failed:
-                # CAMEL returns tool errors as messages, so the SDK's
-                # decorator never sees an exception.
+            if error is not None:
+                # Failures returned as data bypass the SDK's exception handler.
                 from opentelemetry import trace  # type: ignore[import]
 
                 trace.get_current_span().set_status(
-                    trace.StatusCode.ERROR, "Tool execution failed"
+                    trace.StatusCode.ERROR, error
                 )
             output = fields.get("output")
             if output is not None and not isinstance(
@@ -3017,8 +3016,22 @@ class ChatAgent(BaseAgent):
         else:
             response = self._step_impl(input_message, response_format)
 
-        if response.msgs:
+        if _update_span is None:
+            return response
+        if response.terminated:
+            reasons = response.info.get("termination_reasons", [])
+            self._update_traceroot_span(
+                metadata={"termination_reasons": reasons},
+                error="max_tokens_exceeded"
+                if "max_tokens_exceeded" in reasons
+                else None,
+            )
+        if len(response.msgs) == 1:
             self._update_traceroot_span(output=response.msgs[0].content)
+        elif response.msgs:
+            self._update_traceroot_span(
+                output=[msg.content for msg in response.msgs]
+            )
         return response
 
     def _step_impl(
@@ -4211,7 +4224,8 @@ class ChatAgent(BaseAgent):
             logger.warning(result)
 
         self._update_traceroot_span(
-            output=result, tool_failed=error_msg is not None
+            output=result,
+            error="Tool execution failed" if error_msg is not None else None,
         )
         return self._record_tool_calling(
             func_name,

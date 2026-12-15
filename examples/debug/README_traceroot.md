@@ -50,8 +50,12 @@ Open **Tracing → Traces** in the project that owns the key. CAMEL captures
 agent steps and tool executions. The SDK records the underlying OpenAI
 requests. Model requests and the tools CAMEL runs in response appear as
 siblings under the agent. A tool that raises an exception is marked
-`ERROR` even if the agent recovers. A timed-out step is marked `ERROR`
-without a final answer.
+`ERROR` even if the agent recovers.
+
+The agent span records a single answer as text or multiple answers as
+an ordered JSON array. When CAMEL terminates a step, the span metadata
+includes `termination_reasons`. A timeout or `max_tokens_exceeded` marks
+the step as `ERROR` without a final answer.
 
 With `mask_tool_output=True`, CAMEL hides tool results and replaces
 failure details with `Tool execution failed` in the tool span and the
