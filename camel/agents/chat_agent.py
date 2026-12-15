@@ -31,6 +31,7 @@ import threading
 import time
 import uuid
 import warnings
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -109,6 +110,7 @@ from camel.utils import (
     get_model_encoding,
     model_from_json_schema,
 )
+from camel.utils import observe as noop_observe
 from camel.utils.commons import dependencies_required
 from camel.utils.context_utils import ContextUtility
 from camel.utils.tool_result import ToolResult
@@ -143,19 +145,29 @@ try:
 except (ImportError, AttributeError):
     from camel.utils import track_agent
 
-# Langfuse decorator setting
+# TraceRoot instruments the OpenAI client itself. Only add agent and tool
+# spans here, leaving the existing Langfuse decorators on the model layers.
+observe = noop_observe
+traceroot_observe = noop_observe
+_update_span: Optional[Callable[..., None]] = None
 if os.environ.get("LANGFUSE_ENABLED", "False").lower() == "true":
     try:
-        from langfuse.decorators import observe
+        from langfuse.decorators import observe as langfuse_observe
+
+        observe = langfuse_observe
     except ImportError:
-        from camel.utils import observe
+        pass
 elif os.environ.get("TRACEROOT_ENABLED", "False").lower() == "true":
     try:
-        from traceroot import trace as observe  # type: ignore[import]
-    except ImportError:
-        from camel.utils import observe
-else:
-    from camel.utils import observe
+        import traceroot  # type: ignore[import]
+
+        traceroot_observe, _update_span = (
+            traceroot.observe,
+            traceroot.update_current_span,
+        )
+    except (ImportError, AttributeError):
+        logger.warning("TraceRoot requires a compatible traceroot SDK.")
+
 
 # Collect rate-limit error types from whichever provider SDKs are installed.
 # RateLimitError from openai is always present; anthropic's is optional.
@@ -1252,6 +1264,32 @@ class ChatAgent(BaseAgent):
             return json.dumps(result, ensure_ascii=False)
         except (TypeError, ValueError):
             return str(result)
+
+    def _update_traceroot_span(
+        self, *, tool_failed: bool = False, **fields: Any
+    ) -> None:
+        r"""Keep tracing failures from interrupting the agent."""
+        if _update_span is None:
+            return
+        try:
+            if tool_failed:
+                # CAMEL returns tool errors as messages, so the SDK's
+                # decorator never sees an exception.
+                from opentelemetry import trace  # type: ignore[import]
+
+                trace.get_current_span().set_status(
+                    trace.StatusCode.ERROR, "Tool execution failed"
+                )
+            output = fields.get("output")
+            if output is not None and not isinstance(
+                output, (str, int, float)
+            ):
+                # The SDK can inspect private fields of custom objects,
+                # including secrets nested inside a tool result.
+                fields["output"] = self._serialize_tool_result(output)
+            _update_span(**fields)
+        except Exception:
+            logger.warning("Failed to update TraceRoot span", exc_info=True)
 
     def _save_tool_output_log(
         self, func_name: str, content: str
@@ -2938,23 +2976,50 @@ class ChatAgent(BaseAgent):
             generator = self._stream(input_message, response_format)
             return StreamingChatAgentResponse(generator)
 
-        # Execute with timeout if configured
+        return self._step_non_streaming(input_message, response_format)
+
+    @traceroot_observe(
+        name="ChatAgent.step",
+        type="agent",
+        capture_input=False,
+        capture_output=False,
+    )
+    def _step_non_streaming(
+        self,
+        input_message: Union[BaseMessage, str],
+        response_format: Optional[Type[BaseModel]],
+    ) -> ChatAgentResponse:
+        r"""Trace the outcome seen by the caller, including timeouts."""
+        self._update_traceroot_span(
+            input=input_message.content
+            if isinstance(input_message, BaseMessage)
+            else input_message
+        )
         if self.step_timeout is not None:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=1
             ) as executor:
-                future = executor.submit(
+                step = functools.partial(
                     self._step_impl, input_message, response_format
                 )
+                if _update_span is not None:
+                    # Keep the agent span active in the worker thread.
+                    future = executor.submit(copy_context().run, step)
+                else:
+                    future = executor.submit(step)
                 try:
-                    return future.result(timeout=self.step_timeout)
+                    response = future.result(timeout=self.step_timeout)
                 except concurrent.futures.TimeoutError:
                     future.cancel()
                     raise TimeoutError(
                         f"Step timed out after {self.step_timeout}s"
                     )
         else:
-            return self._step_impl(input_message, response_format)
+            response = self._step_impl(input_message, response_format)
+
+        if response.msgs:
+            self._update_traceroot_span(output=response.msgs[0].content)
+        return response
 
     def _step_impl(
         self,
@@ -4098,6 +4163,7 @@ class ChatAgent(BaseAgent):
         )
 
     @observe()
+    @traceroot_observe(type="tool", capture_input=False, capture_output=False)
     def _execute_tool(
         self,
         tool_call_request: ToolCallRequest,
@@ -4116,6 +4182,8 @@ class ChatAgent(BaseAgent):
         tool_call_id = tool_call_request.tool_call_id
         tool = self._internal_tools.get(func_name)
         mask_flag = False
+        error_msg = None
+        self._update_traceroot_span(name=func_name, input=args)
 
         if tool is None:
             error_msg = f"Tool '{func_name}' not found in registered tools"
@@ -4140,6 +4208,9 @@ class ChatAgent(BaseAgent):
                 result = f"Tool execution failed: {error_msg}"
                 logger.warning(f"{error_msg} with result: {result}")
 
+        self._update_traceroot_span(
+            output=result, tool_failed=error_msg is not None
+        )
         return self._record_tool_calling(
             func_name,
             args,

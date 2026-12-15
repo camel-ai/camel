@@ -34,7 +34,7 @@ from openai.lib.streaming.chat import (
 )
 from pydantic import BaseModel
 
-from camel.logger import get_logger as camel_get_logger
+from camel.logger import get_logger
 from camel.messages import OpenAIMessage
 from camel.types import (
     ChatCompletion,
@@ -50,20 +50,7 @@ from camel.utils import (
     update_langfuse_trace,
 )
 
-if os.environ.get("TRACEROOT_ENABLED", "False").lower() == "true":
-    try:
-        from traceroot import get_logger  # type: ignore[import]
-        from traceroot import trace as observe  # type: ignore[import]
-
-        logger = get_logger('base_model')
-    except ImportError:
-        from camel.utils import observe
-
-        logger = camel_get_logger('base_model')
-else:
-    from camel.utils import observe
-
-    logger = camel_get_logger('base_model')
+logger = get_logger('base_model')
 
 
 class _StreamLogger:
@@ -836,7 +823,6 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
         """
         pass
 
-    @observe()
     def run(
         self,
         messages: List[OpenAIMessage],
@@ -911,7 +897,6 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
             self._log_response(final_log_path, result)
         return result
 
-    @observe()
     async def arun(
         self,
         messages: List[OpenAIMessage],
