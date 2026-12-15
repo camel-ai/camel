@@ -1,9 +1,8 @@
 # Trace a CAMEL agent with TraceRoot
 
-Trace a single tool call or follow three agents through a workshop budget
-decision. Each run produces one trace with the inputs, OpenAI requests,
-tool arguments, results and final answer. Both examples use synchronous,
-non-streaming `ChatAgent.step()` calls.
+Trace one synchronous, non-streaming `ChatAgent.step()` call. The agent
+uses CAMEL's `math_add` tool. The trace shows the question, OpenAI
+requests, tool arguments, result and final answer.
 
 ## Setup
 
@@ -41,18 +40,9 @@ For a single agent adding two numbers, run
 python examples/debug/traceroot_example.py
 ```
 
-For a comparison of two venues for 12 guests on a $450 budget, run
-
-```bash
-python examples/debug/traceroot_example.py --workshop
-```
-
-Both commands make billable OpenAI requests. A typical run makes two
-requests for addition or ten for the workshop. The exact count can vary.
-The workshop uses local sample prices and makes no bookings.
-
-The script calls `traceroot.initialize` with `Integration.OPENAI` before
-the first agent runs and calls `traceroot.flush()` before exit.
+A typical run makes two billable OpenAI requests. The script initializes
+TraceRoot with `Integration.OPENAI` before calling the agent and calls
+`traceroot.flush()` before exit.
 
 ## What gets captured
 
@@ -66,8 +56,6 @@ without a final answer.
 Use sample data. Tool arguments and results appear in the trace, so keep
 credentials out of prompts and tool payloads.
 
-### Addition
-
 Expand **ChatAgent.step** to compare the tool result with the final answer.
 The example checks that both equal `224102`.
 
@@ -78,40 +66,8 @@ ChatAgent.step    Question and final answer
 └── ChatCompletion    Uses the result to answer
 ```
 
-### Workshop
-
-Expand **plan_workshop**. The example uses `@traceroot.observe()` to group
-the steps. Each quote gets a fresh agent. They run in sequence, then a
-third agent compares the verified totals and returns a structured decision.
-
-```text
-plan_workshop                         12 guests, budget $450
-├── quote.Loft                        $180 + 12 × $24 = $468
-│   └── ChatAgent.step
-│       ├── ChatCompletion
-│       ├── venue_rates
-│       ├── ChatCompletion
-│       ├── math_multiply
-│       ├── ChatCompletion
-│       ├── math_add
-│       └── ChatCompletion
-├── quote.Garden                      $240 + 12 × $16 = $432
-│   └── ChatAgent.step                Same tools with Garden's rates
-└── compare_quotes
-    └── ChatAgent.step
-        ├── ChatCompletion
-        ├── math_subtract             $450 − $432 = $18
-        └── ChatCompletion
-```
-
-Select **compare_quotes** to see both quotes in its input and
-`{"venue":"Garden","total":432,"remaining":18}` in its output. In a run
-with one request between each tool call, all 24 spans share one trace ID
-across four kinds (4 general spans, 3 agents, 10 LLM requests and 7 tools).
-
 ### Troubleshooting
 
-If the model skips a required tool or returns an unexpected quote, the
-script reports it. Inspect the model request and tool arguments before
-retrying. If no trace appears, check the project key, the host and the
+If the tool result or final answer is incorrect, inspect the model request
+and tool arguments. If no trace appears, check the project key, host and
 tracing flags, then start a fresh Python process.

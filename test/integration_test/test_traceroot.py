@@ -24,7 +24,7 @@ import httpx
 import pytest
 
 
-@pytest.mark.parametrize("case", ["compat", "sum", "workshop", "tools"])
+@pytest.mark.parametrize("case", ["compat", "sum", "tools"])
 def test_traceroot(case: str) -> None:
     r"""Isolate import-time flags and OpenTelemetry's global provider."""
     if case != "compat":
@@ -86,16 +86,13 @@ def _completion(
     )
 
 
-def _addition(answer: str) -> list[httpx.Response]:
-    return [
+def _run_example(answer: str) -> None:
+    from camel.models.stub_model import StubTokenCounter
+
+    replies = [
         _completion(tool="math_add", a=222991, b=1111),
         _completion(answer),
     ]
-
-
-def _run_example(replies: list[httpx.Response]) -> None:
-    from camel.models.stub_model import StubTokenCounter
-
     with (
         patch("httpx.HTTPTransport.handle_request", side_effect=replies),
         patch(
@@ -122,7 +119,7 @@ def _check_compat() -> None:
     sdk.observe.return_value = lambda func: func
     sys.modules["traceroot"] = sdk
 
-    _run_example(_addition("224102"))
+    _run_example("224102")
     sdk.initialize.assert_called_once_with(
         integrations=[sdk.Integration.OPENAI]
     )
@@ -136,115 +133,38 @@ def _check_compat() -> None:
     sdk.flush.assert_called_once()
 
     with pytest.raises(RuntimeError, match="answer"):
-        _run_example(_addition("999"))
+        _run_example("999")
     assert sdk.flush.call_count == 2
 
 
-def _check_example(exporter: "InMemorySpanExporter", workshop: bool) -> None:
-    from opentelemetry.sdk.trace import ReadableSpan  # type: ignore[import]
-
-    if workshop:
-        sys.argv.append("--workshop")
-        replies = [
-            _completion(tool="venue_rates", venue="Loft"),
-            _completion(tool="math_multiply", a=12, b=24),
-            _completion(tool="math_add", a=288, b=180),
-            _completion("468"),
-            _completion(tool="venue_rates", venue="Garden"),
-            _completion(tool="math_multiply", a=12, b=16),
-            _completion(tool="math_add", a=192, b=240),
-            _completion("432"),
-            _completion(tool="math_subtract", a=450, b=432),
-            _completion('{"venue":"Garden","total":432,"remaining":18}'),
-        ]
-    else:
-        replies = _addition("224102")
-    _run_example(replies)
-    spans = sorted(
+def _check_example(exporter: "InMemorySpanExporter") -> None:
+    _run_example("224102")
+    root, first, tool, last = sorted(
         exporter.get_finished_spans(), key=lambda span: span.start_time or 0
     )
-    root = spans[0]
     assert root.parent is None
-    children: dict[int, list[ReadableSpan]] = {}
-    for span in spans[1:]:
+    for span in (first, tool, last):
         assert span.context.trace_id == root.context.trace_id
-        assert span.parent is not None
-        children.setdefault(span.parent.span_id, []).append(span)
+        assert span.parent and span.parent.span_id == root.context.span_id
 
-    if workshop:
-        assert len(spans) == 24
-        assert root.name == "plan_workshop"
-        assert root.attributes["traceroot.span.type"] == "span"
-        assert json.loads(str(root.attributes["traceroot.span.input"])) == {
-            "guests": 12,
-            "budget": 450,
-        }
-        assert json.loads(str(root.attributes["traceroot.span.output"])) == {
-            "venue": "Garden",
-            "total": 432,
-            "remaining": 18,
-        }
-        stages = children[root.context.span_id]
-        assert [stage.name for stage in stages] == [
-            "quote.Loft",
-            "quote.Garden",
-            "compare_quotes",
-        ]
-        comparison = stages[-1].attributes["traceroot.span.input"]
-        assert json.loads(str(comparison)) == {
-            "quotes": {"Loft": 468, "Garden": 432},
-            "budget": 450,
-        }
-        for stage, outputs in zip(
-            stages,
-            [
-                [{"room": 180, "per_guest": 24}, 288, 468],
-                [{"room": 240, "per_guest": 16}, 192, 432],
-                [18],
-            ],
-        ):
-            (agent,) = children[stage.context.span_id]
-            assert agent.name == "ChatAgent.step"
-            assert agent.attributes["traceroot.span.type"] == "agent"
-            calls = children[agent.context.span_id]
-            expected = (
-                ["math_subtract"]
-                if stage.name == "compare_quotes"
-                else ["venue_rates", "math_multiply", "math_add"]
-            )
-            tools = calls[1::2]
-            assert [tool.name for tool in tools] == expected
-            assert all(call.name == "ChatCompletion" for call in calls[::2])
-            assert all(
-                tool.attributes["traceroot.span.type"] == "tool"
-                for tool in tools
-            )
-            assert [
-                json.loads(str(tool.attributes["traceroot.span.output"]))
-                for tool in tools
-            ] == outputs
-    else:
-        assert len(spans) == 4
-        first, tool, last = children[root.context.span_id]
-        assert root.name == "ChatAgent.step"
-        assert root.attributes["traceroot.span.type"] == "agent"
-        assert "222991" in str(root.attributes["traceroot.span.input"])
-        assert root.attributes["traceroot.span.output"] == "224102"
-        assert tool.name == "math_add"
-        assert tool.attributes["traceroot.span.type"] == "tool"
-        assert json.loads(str(tool.attributes["traceroot.span.input"])) == {
-            "a": 222991,
-            "b": 1111,
-        }
-        assert tool.attributes["traceroot.span.output"] == 224102
-        assert "math_add" in str(first.attributes["input.value"])
-        messages = json.loads(str(last.attributes["input.value"]))["messages"]
-        assert messages[-1]["role"] == "tool"
-        assert messages[-1]["content"] == "224102"
+    assert root.name == "ChatAgent.step"
+    assert root.attributes["traceroot.span.type"] == "agent"
+    assert "222991" in str(root.attributes["traceroot.span.input"])
+    assert root.attributes["traceroot.span.output"] == "224102"
+    assert tool.name == "math_add"
+    assert tool.attributes["traceroot.span.type"] == "tool"
+    assert json.loads(str(tool.attributes["traceroot.span.input"])) == {
+        "a": 222991,
+        "b": 1111,
+    }
+    assert tool.attributes["traceroot.span.output"] == 224102
+    assert "math_add" in str(first.attributes["input.value"])
+    messages = json.loads(str(last.attributes["input.value"]))["messages"]
+    assert messages[-1]["role"] == "tool"
+    assert messages[-1]["content"] == "224102"
 
-    models = [span for span in spans if span.name == "ChatCompletion"]
-    assert len(models) == len(replies)
-    for model in models:
+    for model in (first, last):
+        assert model.name == "ChatCompletion"
         assert model.attributes["openinference.span.kind"] == "LLM"
         assert model.attributes["input.value"]
         assert model.attributes["output.value"]
@@ -343,4 +263,4 @@ if __name__ == "__main__":
         if scenario == "tools":
             _check_tools(sink)
         else:
-            _check_example(sink, scenario == "workshop")
+            _check_example(sink)
