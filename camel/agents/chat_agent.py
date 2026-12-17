@@ -145,7 +145,7 @@ try:
 except (ImportError, AttributeError):
     from camel.utils import track_agent
 
-# TraceRoot instruments the OpenAI client itself. Only add agent and tool
+# traceroot instruments the OpenAI client itself. Only add agent and tool
 # spans here, leaving the existing Langfuse decorators on the model layers.
 observe = noop_observe
 traceroot_observe = noop_observe
@@ -166,7 +166,7 @@ elif os.environ.get("TRACEROOT_ENABLED", "False").lower() == "true":
             traceroot.update_current_span,
         )
     except (ImportError, AttributeError):
-        logger.warning("TraceRoot requires a compatible traceroot SDK.")
+        logger.warning("traceroot requires a compatible traceroot SDK.")
 
 
 # Collect rate-limit error types from whichever provider SDKs are installed.
@@ -1288,7 +1288,7 @@ class ChatAgent(BaseAgent):
                 fields["output"] = self._serialize_tool_result(output)
             _update_span(**fields)
         except Exception:
-            logger.warning("Failed to update TraceRoot span", exc_info=True)
+            logger.warning("Failed to update traceroot span", exc_info=True)
 
     def _save_tool_output_log(
         self, func_name: str, content: str

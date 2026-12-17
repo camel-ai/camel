@@ -26,7 +26,7 @@ try:
     import traceroot  # type: ignore[import]
 except ImportError as exc:
     raise ImportError(
-        "Install the TraceRoot SDK as described in README_traceroot.md."
+        "Install the traceroot SDK as described in README_traceroot.md."
     ) from exc
 
 

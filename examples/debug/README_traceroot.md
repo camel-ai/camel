@@ -1,4 +1,4 @@
-# Trace a CAMEL agent with TraceRoot
+# Trace a CAMEL agent with traceroot
 
 Trace one synchronous, non-streaming `ChatAgent.step()` call. The agent
 uses CAMEL's `math_add` tool. The trace shows the question, OpenAI
@@ -7,7 +7,7 @@ requests, tool arguments, result and final answer.
 ## Setup
 
 From the root of this CAMEL checkout, install the local source and the
-optional [TraceRoot Python SDK](https://traceroot.ai/docs/tracing/python-sdk).
+optional [traceroot Python SDK](https://traceroot.ai/docs/tracing/python-sdk).
 The SDK requires Python 3.11 or later. This example uses Python 3.12.
 
 ```bash
@@ -16,7 +16,7 @@ source .venv/bin/activate
 uv pip install -e . 'traceroot==0.5.2'
 ```
 
-Get a project API key from [TraceRoot](https://app.traceroot.ai) and an
+Get a project API key from [traceroot](https://app.traceroot.ai) and an
 [OpenAI API key](https://platform.openai.com/api-keys) with access to
 [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini).
 Set the variables in the same shell **before importing CAMEL**. Langfuse
@@ -29,7 +29,7 @@ export TRACEROOT_API_KEY="your-traceroot-project-key"
 export OPENAI_API_KEY="your-openai-key"
 ```
 
-For self-hosted TraceRoot, also set `TRACEROOT_HOST_URL` to the API origin,
+For self-hosted traceroot, also set `TRACEROOT_HOST_URL` to the API origin,
 for example `http://localhost:8000`, without an API path.
 
 ## Usage
@@ -41,7 +41,7 @@ python examples/debug/traceroot_example.py
 ```
 
 A typical run makes two billable OpenAI requests. The script initializes
-TraceRoot with `Integration.OPENAI` before calling the agent and calls
+traceroot with `Integration.OPENAI` before calling the agent and calls
 `traceroot.flush()` before exit.
 
 ## What gets captured
