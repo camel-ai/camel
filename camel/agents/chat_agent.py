@@ -71,7 +71,6 @@ from camel.agents._utils import (
     convert_to_schema,
     get_info_dict,
     handle_logprobs,
-    safe_model_dump,
 )
 from camel.agents.base import BaseAgent
 from camel.logger import get_logger
@@ -113,7 +112,7 @@ from camel.utils import (
     traceroot,
 )
 from camel.utils import observe as noop_observe
-from camel.utils.commons import dependencies_required
+from camel.utils.commons import dependencies_required, safe_model_dump
 from camel.utils.context_utils import ContextUtility
 from camel.utils.stream_utils import close_async_stream
 from camel.utils.tool_result import ToolResult
@@ -300,18 +299,18 @@ class StreamingChatAgentResponse:
             # If already consumed, iterate over stored responses
             yield from self._responses
         else:
-            try:
-                for response in self._generator:
-                    self._responses.append(response)
-                    self._current_response = response
-                    yield response
-            finally:
-                self.close()
+            # A preview may stop iterating and read the final response later.
+            for response in self._generator:
+                self._responses.append(response)
+                self._current_response = response
+                yield response
+            self._consumed = True
 
     def close(self) -> None:
         r"""Release an unfinished stream without consuming more tokens."""
-        self._consumed = True
-        self._generator.close()
+        if not self._consumed:
+            self._generator.close()
+            self._consumed = True
 
     def __getattr__(self, name):
         r"""Forward any other attribute access to the latest response."""
@@ -338,6 +337,7 @@ class AsyncStreamingChatAgentResponse:
         self._current_response: Optional[ChatAgentResponse] = None
         self._responses: List[ChatAgentResponse] = []
         self._consumed = False
+        self._close_lock = asyncio.Lock()
 
     async def _ensure_latest_response(self):
         r"""Ensure the latest response by consuming the async generator."""
@@ -371,20 +371,20 @@ class AsyncStreamingChatAgentResponse:
         else:
             # If not consumed, consume and yield
             async def _consume_and_yield():
-                try:
-                    async for response in self._async_generator:
-                        self._responses.append(response)
-                        self._current_response = response
-                        yield response
-                finally:
-                    await self.aclose()
+                async for response in self._async_generator:
+                    self._responses.append(response)
+                    self._current_response = response
+                    yield response
+                self._consumed = True
 
             return _consume_and_yield()
 
     async def aclose(self) -> None:
         r"""Release an unfinished stream without consuming more tokens."""
-        self._consumed = True
-        await self._async_generator.aclose()
+        async with self._close_lock:
+            if not self._consumed:
+                await self._async_generator.aclose()
+                self._consumed = True
 
 
 @track_agent(name="ChatAgent")
@@ -1383,7 +1383,10 @@ class ChatAgent(BaseAgent):
         with span:
             try:
                 while True:
-                    with trace.use_span(span):
+                    with (
+                        traceroot.use_session(session_id),
+                        trace.use_span(span),
+                    ):
                         chunk = next(stream, None)
                         if chunk is None:
                             if last is not None:
@@ -1398,7 +1401,7 @@ class ChatAgent(BaseAgent):
                         deltas.append(chunk.msgs[0].content)
                     yield chunk
             finally:
-                with trace.use_span(span):
+                with traceroot.use_session(session_id), trace.use_span(span):
                     stream.close()
 
     async def _trace_astream(
@@ -1415,7 +1418,10 @@ class ChatAgent(BaseAgent):
         with span:
             try:
                 while True:
-                    with trace.use_span(span):
+                    with (
+                        traceroot.use_session(session_id),
+                        trace.use_span(span),
+                    ):
                         chunk = await anext(stream, None)
                         if chunk is None:
                             if last is not None:
@@ -1430,7 +1436,7 @@ class ChatAgent(BaseAgent):
                         deltas.append(chunk.msgs[0].content)
                     yield chunk
             finally:
-                with trace.use_span(span):
+                with traceroot.use_session(session_id), trace.use_span(span):
                     await stream.aclose()
 
     def _save_tool_output_log(
@@ -3122,9 +3128,10 @@ class ChatAgent(BaseAgent):
                 )
             return StreamingChatAgentResponse(generator)
 
-        return self._step_non_streaming(
-            input_message, response_format, session_id
-        )
+        with traceroot.use_session(session_id):
+            return self._step_non_streaming(
+                input_message, response_format, session_id
+            )
 
     @traceroot.observe(
         name="ChatAgent.step",
@@ -3462,9 +3469,10 @@ class ChatAgent(BaseAgent):
                 )
             return AsyncStreamingChatAgentResponse(generator)
 
-        return await self._astep_non_streaming(
-            input_message, response_format, session_id
-        )
+        with traceroot.use_session(session_id):
+            return await self._astep_non_streaming(
+                input_message, response_format, session_id
+            )
 
     @traceroot.observe(
         name="ChatAgent.astep",
@@ -4437,12 +4445,7 @@ class ChatAgent(BaseAgent):
                     raw_result = await tool(**args)
 
                 else:
-                    # Fallback: synchronous call
-                    # Use functools.partial to properly capture args
-                    loop = asyncio.get_running_loop()
-                    raw_result = await loop.run_in_executor(
-                        None, functools.partial(tool, **args)
-                    )
+                    raw_result = await asyncio.to_thread(tool, **args)
 
                 if self.mask_tool_output:
                     with self._secure_result_store_lock:
@@ -5552,12 +5555,7 @@ class ChatAgent(BaseAgent):
                         result = await tool(**args)
 
                     else:
-                        # Fallback: synchronous call
-                        # Use functools.partial to properly capture args
-                        loop = asyncio.get_running_loop()
-                        result = await loop.run_in_executor(
-                            None, functools.partial(tool, **args)
-                        )
+                        result = await asyncio.to_thread(tool, **args)
 
                     # Handle mask_tool_output
                     if self.mask_tool_output:

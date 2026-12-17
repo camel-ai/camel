@@ -30,7 +30,10 @@ logger = get_logger(__name__)
 
 async def close_async_stream(stream: Any) -> None:
     """Close async generators and SDK streams exposing aclose or close."""
-    close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+    # Prefer the close method supported by OpenAI streams and their proxies.
+    close = getattr(stream, "close", None)
+    if not callable(close):
+        close = getattr(stream, "aclose", None)
     if callable(close):
         result = close()
         if inspect.isawaitable(result):

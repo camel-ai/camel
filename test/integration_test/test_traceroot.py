@@ -23,24 +23,40 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
+from traceroot_test_support import (
+    _agent,
+    _check_fallback_stream_tools,
+    _check_fallback_usage,
+    _check_nested_sessions,
+    _completion,
+    _stream_response,
+)
 
 
 @pytest.mark.parametrize(
     "case",
     [
         "compat",
+        "stream_preview_sync",
+        "stream_preview_async",
+        "stream_close_async",
         "sum",
         "tools",
         "outcomes",
         "paths",
         "close",
+        "fallback_usage",
+        "fallback_stream_tools",
+        "fallback_reused_tool_index",
+        "nested_sessions",
         "sessions",
         "providers",
     ],
 )
 def test_traceroot(case: str) -> None:
     r"""Isolate import-time flags and OpenTelemetry's global provider."""
-    if case != "compat":
+    tracing_disabled = case.startswith("stream_")
+    if case != "compat" and not tracing_disabled:
         pytest.importorskip("traceroot", minversion="0.5.2")
     if case == "providers":
         for package in ("cohere", "anthropic", "boto3"):
@@ -53,7 +69,7 @@ def test_traceroot(case: str) -> None:
             **os.environ,
             "PYTHONPATH": str(root),
             "PYTHON_DOTENV_DISABLED": "1",
-            "TRACEROOT_ENABLED": "true",
+            "TRACEROOT_ENABLED": "false" if tracing_disabled else "true",
             "LANGFUSE_ENABLED": "false",
             "TRACEROOT_API_KEY": "test",
             "TRACEROOT_HOST_URL": "https://traceroot.invalid",
@@ -65,98 +81,105 @@ def test_traceroot(case: str) -> None:
     )
 
 
-def _completion(
-    content: str = "", *, tool: str = "", **arguments: object
-) -> httpx.Response:
-    r"""Simulate only the OpenAI response. CAMEL executes the real tools."""
-    if tool:
-        message = {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": f"call_{tool}",
-                    "type": "function",
-                    "function": {
-                        "name": tool,
-                        "arguments": json.dumps(arguments),
-                    },
-                }
-            ],
-        }
-        reason = "tool_calls"
-    else:
-        message = {"role": "assistant", "content": content}
-        reason = "stop"
-
-    return httpx.Response(
-        200,
-        json={
-            "id": f"chatcmpl-{reason}",
-            "object": "chat.completion",
-            "created": 1,
-            "model": "gpt-5.4-mini",
-            "choices": [
-                {"index": 0, "message": message, "finish_reason": reason}
-            ],
-        },
+def _check_preview_sync() -> None:
+    reply = _stream_response(
+        _completion("DO"), extra_deltas=({"content": "NE"},)
     )
+    with patch("httpx.HTTPTransport.handle_request", return_value=reply):
+        response = _agent(True, stream_accumulate=True).step("Answer")
+        for preview in response:
+            assert preview.msg.content == "DO"
+            break
+        assert response.msg.content == "DONE"
+        assert response.info["partial"] is False
+        response.close()
+        response.close()
 
 
-def _stream_response(reply: httpx.Response) -> httpx.Response:
-    r"""Include a usage chunk so CAMEL stops before the SDK sees [DONE]."""
-    data = reply.json()
-    (choice,) = data.pop("choices")
-    delta = choice["message"]
-    for call in delta.get("tool_calls", []):
-        call["index"] = 0
-    data["object"] = "chat.completion.chunk"
-    chunks = [
-        {
-            **data,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-        },
-        {
-            **data,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": choice["finish_reason"],
-                }
+async def _check_preview_async() -> None:
+    reply = _stream_response(
+        _completion("DO"), extra_deltas=({"content": "NE"},)
+    )
+    with patch(
+        "httpx.AsyncHTTPTransport.handle_async_request", return_value=reply
+    ):
+        response = await _agent(True, stream_accumulate=True).astep("Answer")
+        async for preview in response:
+            assert preview.msg.content == "DO"
+            break
+        # Allow Python to finalize the temporary iterator.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        final = await response
+        assert final.msg.content == "DONE"
+        assert final.info["partial"] is False
+        await response.aclose()
+        await response.aclose()
+
+
+async def _check_async_stream_close() -> None:
+    from openai import AsyncStream
+
+    from camel.utils.stream_utils import close_async_stream
+
+    class StreamProxy(AsyncStream):
+        """Model a wrapper whose aclose delegates to the SDK stream."""
+
+        def __init__(self, stream):
+            self.stream = stream
+
+        async def __anext__(self):
+            return await anext(self.stream)
+
+        async def close(self):
+            await self.stream.close()
+
+        async def aclose(self):
+            await self.stream.aclose()
+
+    def add() -> int:
+        """Return the sum of three and four."""
+        return 7
+
+    agent = _agent(True, tools=[add], stream_accumulate=True)
+    client = agent.model_backend.current_model._async_client
+    create = client.chat.completions.create
+    proxies = []
+
+    async def wrap(*args, **kwargs):
+        proxy = StreamProxy(await create(*args, **kwargs))
+        proxies.append(proxy)
+        return proxy
+
+    with (
+        patch.object(client.chat.completions, "create", side_effect=wrap),
+        patch(
+            "httpx.AsyncHTTPTransport.handle_async_request",
+            side_effect=[
+                _stream_response(_completion(tool="add")),
+                _stream_response(_completion("7")),
             ],
-        },
-        {
-            **data,
-            "choices": [],
-            "usage": {
-                "completion_tokens": 2,
-                "prompt_tokens": 3,
-                "total_tokens": 5,
-            },
-        },
-    ]
-    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
-    return httpx.Response(
-        200,
-        headers={"Content-Type": "text/event-stream"},
-        content=body + "data: [DONE]\n\n",
-    )
+        ) as http,
+    ):
+        response = await agent.astep("Add")
+        final = await response
+        assert final.msg.content == "7"
+        assert final.info["tool_calls"][0].result == 7
+        assert http.call_count == len(proxies) == 2
+        assert all(proxy.stream.response.is_closed for proxy in proxies)
 
+    closed = asyncio.Event()
 
-def _agent(stream: bool, **kwargs):
-    from camel.agents import ChatAgent
-    from camel.models import OpenAIModel
-    from camel.models.stub_model import StubTokenCounter
-    from camel.types import ModelType
+    async def generator():
+        try:
+            yield "preview"
+        finally:
+            closed.set()
 
-    return ChatAgent(
-        model=OpenAIModel(
-            ModelType.GPT_5_4_MINI,
-            model_config_dict={"stream": stream},
-            token_counter=StubTokenCounter(),
-        ),
-        **kwargs,
-    )
+    stream = generator()
+    assert await anext(stream) == "preview"
+    await close_async_stream(stream)
+    assert closed.is_set()
 
 
 def _run_example(answer: str) -> None:
@@ -478,17 +501,18 @@ async def _check_close(exporter: "InMemorySpanExporter") -> None:
         it = iter(stream)
         next(it)
         assert not trace.get_current_span().is_recording()
-        it.close()
+        stream.close()
+        stream.close()
         check_closed()
     with patch(
         "httpx.AsyncHTTPTransport.handle_async_request",
         return_value=_stream_response(_completion("Hello")),
     ):
         stream = await _agent(True).astep("Hello")
-        ait = aiter(stream)
-        await anext(ait)
+        async for _ in stream:
+            break
         assert not trace.get_current_span().is_recording()
-        await ait.aclose()
+        await asyncio.gather(stream.aclose(), stream.aclose())
         check_closed()
 
     started = asyncio.Event()
@@ -744,6 +768,17 @@ if __name__ == "__main__":
     if scenario == "compat":
         _check_compat()
         sys.exit(0)
+    if scenario.startswith("stream_"):
+        from camel.utils import traceroot as integration
+
+        assert integration.update_span is None
+        if scenario == "stream_preview_sync":
+            _check_preview_sync()
+        elif scenario == "stream_preview_async":
+            asyncio.run(_check_preview_async())
+        else:
+            asyncio.run(_check_async_stream_close())
+        sys.exit(0)
 
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # type: ignore[import]
         InMemorySpanExporter,
@@ -760,6 +795,14 @@ if __name__ == "__main__":
             asyncio.run(_check_paths(sink))
         elif scenario == "close":
             asyncio.run(_check_close(sink))
+        elif scenario == "fallback_usage":
+            asyncio.run(_check_fallback_usage(sink))
+        elif scenario == "fallback_stream_tools":
+            asyncio.run(_check_fallback_stream_tools(sink))
+        elif scenario == "fallback_reused_tool_index":
+            asyncio.run(_check_fallback_stream_tools(sink, reuse_index=True))
+        elif scenario == "nested_sessions":
+            asyncio.run(_check_nested_sessions(sink))
         elif scenario == "providers":
             asyncio.run(_check_providers(sink))
         elif scenario == "sessions":

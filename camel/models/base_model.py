@@ -50,6 +50,7 @@ from camel.utils import (
     get_current_agent_session_id,
     update_langfuse_trace,
 )
+from camel.utils.commons import safe_model_dump
 from camel.utils.stream_utils import close_async_stream
 from camel.utils.traceroot import ModelTrace, model_trace
 
@@ -85,13 +86,17 @@ class _StreamLogger:
         self._log()
 
     def _collect(self, chunk: ChatCompletionChunk) -> None:
+        if self._trace and not self._trace.captured:
+            try:
+                self._trace.collect_tool_calls(chunk)
+            except (AttributeError, TypeError):
+                logger.debug(
+                    "Unable to capture streamed tool calls", exc_info=True
+                )
         self._id = self._id or getattr(chunk, 'id', '')
         self._model = self._model or getattr(chunk, 'model', '')
         if chunk.usage:
-            u = chunk.usage
-            self._usage = (
-                u.model_dump() if hasattr(u, 'model_dump') else u.dict()
-            )
+            self._usage = safe_model_dump(chunk.usage)
         if chunk.choices:
             choice = chunk.choices[0]
             if choice.delta and choice.delta.content:

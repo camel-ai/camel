@@ -24,7 +24,9 @@ from time import time_ns
 from typing import Any, Callable, Iterator, Optional
 
 from camel.logger import get_logger
+from camel.types import ChatCompletionChunk
 from camel.utils import observe as noop_observe
+from camel.utils.commons import safe_model_dump
 
 logger = get_logger(__name__)
 
@@ -43,6 +45,11 @@ if (
         logger.warning("traceroot requires a compatible traceroot SDK.")
 
 
+_inherited_session: ContextVar[Optional[str]] = ContextVar(
+    "camel_traceroot_session", default=None
+)
+
+
 def session_id(default: str) -> str:
     """Read the caller's session before creating a child span."""
     if update_span is not None:
@@ -56,11 +63,25 @@ def session_id(default: str) -> str:
                 context.get_value("session.id")
                 or parent.get("traceroot.trace.session_id")
                 or parent.get("session.id")
+                or _inherited_session.get()
                 or default
             )
         except ImportError:
             pass
     return default
+
+
+@contextmanager
+def use_session(session: str) -> Iterator[None]:
+    """Carry the resolved session into child spans and nested agents."""
+    if update_span is None:
+        yield
+        return
+    token = _inherited_session.set(session)
+    try:
+        yield
+    finally:
+        _inherited_session.reset(token)
 
 
 _active: ContextVar[Optional[ModelTrace]] = ContextVar(
@@ -110,6 +131,34 @@ class ModelTrace:
         self.messages = messages
         self.start = time_ns()
         self.captured = False
+        self._tool_calls: dict[tuple[int, int], list[dict[str, Any]]] = {}
+
+    def collect_tool_calls(self, chunk: ChatCompletionChunk) -> None:
+        """Join streamed tool call fragments by choice and tool index."""
+        for choice in chunk.choices:
+            for delta in getattr(choice.delta, "tool_calls", None) or ():
+                calls = self._tool_calls.setdefault(
+                    (choice.index, delta.index), []
+                )
+                # A new ID can reuse a tool slot on compatible backends.
+                if not calls or (
+                    delta.id and calls[-1]["id"] not in ("", delta.id)
+                ):
+                    calls.append(
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                call = calls[-1]
+                if delta.id:
+                    call["id"] = delta.id
+                if delta.function:
+                    call["function"]["name"] += delta.function.name or ""
+                    call["function"]["arguments"] += (
+                        delta.function.arguments or ""
+                    )
 
     @contextmanager
     def activate(self) -> Iterator[None]:
@@ -154,7 +203,24 @@ class ModelTrace:
                     if isinstance(answer, str)
                     else json.dumps(answer, default=str)
                 )
-                usage = result.usage.model_dump() if result.usage else None
+                if result.usage is not None:
+                    try:
+                        usage = safe_model_dump(result.usage)
+                    except Exception:
+                        logger.debug(
+                            "Unable to serialize model usage", exc_info=True
+                        )
+            elif self._tool_calls:
+                output = json.dumps(
+                    {
+                        "content": output,
+                        "tool_calls": [
+                            call
+                            for index in sorted(self._tool_calls)
+                            for call in self._tool_calls[index]
+                        ],
+                    }
+                )
 
             with trace.get_tracer(__name__).start_as_current_span(
                 self.model,
