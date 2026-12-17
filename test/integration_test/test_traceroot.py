@@ -12,6 +12,7 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
+import asyncio
 import json
 import os
 import runpy
@@ -24,11 +25,26 @@ import httpx
 import pytest
 
 
-@pytest.mark.parametrize("case", ["compat", "sum", "tools", "outcomes"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "compat",
+        "sum",
+        "tools",
+        "outcomes",
+        "paths",
+        "close",
+        "sessions",
+        "providers",
+    ],
+)
 def test_traceroot(case: str) -> None:
     r"""Isolate import-time flags and OpenTelemetry's global provider."""
     if case != "compat":
         pytest.importorskip("traceroot", minversion="0.5.2")
+    if case == "providers":
+        for package in ("cohere", "anthropic", "boto3"):
+            pytest.importorskip(package)
     root = Path(__file__).resolve().parents[2]
     subprocess.run(
         [sys.executable, __file__, case],
@@ -86,6 +102,63 @@ def _completion(
     )
 
 
+def _stream_response(reply: httpx.Response) -> httpx.Response:
+    r"""Include a usage chunk so CAMEL stops before the SDK sees [DONE]."""
+    data = reply.json()
+    (choice,) = data.pop("choices")
+    delta = choice["message"]
+    for call in delta.get("tool_calls", []):
+        call["index"] = 0
+    data["object"] = "chat.completion.chunk"
+    chunks = [
+        {
+            **data,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+        },
+        {
+            **data,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": choice["finish_reason"],
+                }
+            ],
+        },
+        {
+            **data,
+            "choices": [],
+            "usage": {
+                "completion_tokens": 2,
+                "prompt_tokens": 3,
+                "total_tokens": 5,
+            },
+        },
+    ]
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    return httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        content=body + "data: [DONE]\n\n",
+    )
+
+
+def _agent(stream: bool, **kwargs):
+    from camel.agents import ChatAgent
+    from camel.models import OpenAIModel
+    from camel.models.stub_model import StubTokenCounter
+    from camel.types import ModelType
+
+    return ChatAgent(
+        model=OpenAIModel(
+            ModelType.GPT_5_4_MINI,
+            model_config_dict={"stream": stream},
+            token_counter=StubTokenCounter(),
+        ),
+        **kwargs,
+    )
+
+
 def _run_example(answer: str) -> None:
     from camel.models.stub_model import StubTokenCounter
 
@@ -113,6 +186,7 @@ def _check_compat() -> None:
             "initialize",
             "observe",
             "update_current_span",
+            "update_current_trace",
             "flush",
         ]
     )
@@ -290,7 +364,9 @@ def _check_outcomes(exporter: "InMemorySpanExporter") -> None:
     ):
         nested.step("Hello")
     traceroot.flush()
-    exceeded, completed, timed_out = exporter.get_finished_spans()
+    exceeded, completed, timed_out = (
+        s for s in exporter.get_finished_spans() if s.name == "ChatAgent.step"
+    )
     assert exceeded.status.status_code == trace.StatusCode.ERROR
     assert "traceroot.span.output" not in exceeded.attributes
     metadata = json.loads(str(exceeded.attributes["traceroot.span.metadata"]))
@@ -302,6 +378,365 @@ def _check_outcomes(exporter: "InMemorySpanExporter") -> None:
     ]
     assert timed_out.status.status_code == trace.StatusCode.ERROR
     assert "traceroot.span.output" not in timed_out.attributes
+
+
+async def _check_paths(exporter: "InMemorySpanExporter") -> None:
+    import traceroot
+    from opentelemetry import trace
+
+    traceroot.initialize(integrations=[traceroot.Integration.OPENAI])
+    await _check_structured(exporter)
+    marker = "private-receipt-789"
+
+    def fail_receipt() -> None:
+        r"""Simulate a sensitive tool failure."""
+        raise RuntimeError(marker)
+
+    for asynchronous in (False, True):
+        for stream in (False, True):
+            exporter.clear()
+            agent = _agent(stream, tools=[fail_receipt], mask_tool_output=True)
+            transport = (
+                "httpx.AsyncHTTPTransport.handle_async_request"
+                if asynchronous
+                else "httpx.HTTPTransport.handle_request"
+            )
+            replies = [_completion(tool="fail_receipt"), _completion("Done")]
+            if stream:
+                replies = [_stream_response(reply) for reply in replies]
+            with (
+                patch(transport, side_effect=replies) as http,
+                patch("camel.agents.chat_agent.logger.warning") as warning,
+            ):
+                response = (
+                    await agent.astep("Check")
+                    if asynchronous
+                    else agent.step("Check")
+                )
+                if stream:
+                    response = (
+                        await response if asynchronous else list(response)[-1]
+                    )
+                assert response.info["tool_calls"]
+                assert warning.called
+                assert http.call_count == 2
+                assert marker not in str(warning.call_args_list)
+                payload = http.call_args.args[0].content.decode()
+                assert marker not in payload
+                assert "Tool execution failed" in payload
+
+            # No sleep, second flush or GC. Keep the agent and replies alive.
+            traceroot.flush()
+            spans = exporter.get_finished_spans()
+            assert all(marker not in span.to_json() for span in spans)
+            root, first, tool, last = sorted(
+                spans, key=lambda s: s.start_time or 0
+            )
+            assert root.attributes["traceroot.span.type"] == "agent"
+            assert root.attributes["traceroot.span.output"] == "Done"
+            assert root.status.status_code != trace.StatusCode.ERROR
+            for child in (first, tool, last):
+                assert (
+                    child.parent
+                    and child.parent.span_id == root.context.span_id
+                )
+                assert child.context.trace_id == root.context.trace_id
+            assert tool.name == "fail_receipt"
+            assert tool.status.status_code == trace.StatusCode.ERROR
+            assert "Tool execution failed" in str(
+                tool.attributes["traceroot.span.output"]
+            )
+            for model in (first, last):
+                assert model.attributes["openinference.span.kind"] == "LLM"
+                assert model.attributes["output.value"]
+
+
+async def _check_close(exporter: "InMemorySpanExporter") -> None:
+    import traceroot
+    from opentelemetry import trace
+
+    traceroot.initialize(integrations=[traceroot.Integration.OPENAI])
+
+    def check_closed(tool: bool = False) -> None:
+        traceroot.flush()
+        spans = exporter.get_finished_spans()
+        # Complete both the still-open model and its agent on first flush.
+        assert len(spans) == (3 if tool else 2)
+        (root,) = [s for s in spans if s.parent is None]
+        assert root.attributes["traceroot.span.type"] == "agent"
+        assert any(s.name == "ChatCompletion" for s in spans)
+        if tool:
+            assert any(s.name == "wait_for_cancellation" for s in spans)
+        assert not trace.get_current_span().is_recording()
+        exporter.clear()
+
+    with patch(
+        "httpx.HTTPTransport.handle_request",
+        return_value=_stream_response(_completion("Hello")),
+    ):
+        stream = _agent(True).step("Hello")
+        it = iter(stream)
+        next(it)
+        assert not trace.get_current_span().is_recording()
+        it.close()
+        check_closed()
+    with patch(
+        "httpx.AsyncHTTPTransport.handle_async_request",
+        return_value=_stream_response(_completion("Hello")),
+    ):
+        stream = await _agent(True).astep("Hello")
+        ait = aiter(stream)
+        await anext(ait)
+        assert not trace.get_current_span().is_recording()
+        await ait.aclose()
+        check_closed()
+
+    started = asyncio.Event()
+
+    async def wait_for_cancellation() -> None:
+        r"""Wait for cancellation of an in-flight tool."""
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch(
+        "httpx.AsyncHTTPTransport.handle_async_request",
+        return_value=_stream_response(
+            _completion(tool="wait_for_cancellation")
+        ),
+    ):
+        stream = await _agent(True, tools=[wait_for_cancellation]).astep(
+            "Wait"
+        )
+        task = asyncio.ensure_future(stream)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        check_closed(tool=True)
+
+
+async def _check_structured(exporter: "InMemorySpanExporter") -> None:
+    import traceroot
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        value: str
+
+    # The final event repeats the complete JSON after the content deltas.
+    answer = '{"value":"ok"}'
+    with (
+        patch(
+            "httpx.HTTPTransport.handle_request",
+            return_value=_stream_response(_completion(answer)),
+        ),
+        patch(
+            "httpx.AsyncHTTPTransport.handle_async_request",
+            return_value=_stream_response(_completion(answer)),
+        ),
+    ):
+        list(_agent(True).step("JSON", response_format=Answer))
+        response = await _agent(True).astep("JSON", response_format=Answer)
+        await response
+    traceroot.flush()
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 4
+    for model, agent in (spans[:2], spans[2:]):
+        assert model.parent and model.parent.span_id == agent.context.span_id
+        assert agent.attributes["traceroot.span.output"] == answer
+    exporter.clear()
+
+
+async def _check_sessions(exporter: "InMemorySpanExporter") -> None:
+    import traceroot
+
+    traceroot.initialize()
+    await _check_structured(exporter)
+    agent = _agent(False)
+    with (
+        patch(
+            "httpx.HTTPTransport.handle_request",
+            side_effect=[_completion("One"), _completion("Three")],
+        ),
+        patch(
+            "httpx.AsyncHTTPTransport.handle_async_request",
+            return_value=_completion("Two"),
+        ),
+    ):
+        agent.step("One")
+        await agent.astep("Two")
+        with traceroot.using_attributes(session_id="caller"):
+            agent.step("Three")
+    traceroot.flush()
+    spans = exporter.get_finished_spans()
+    agents = [
+        s for s in spans if s.attributes.get("traceroot.span.type") == "agent"
+    ]
+    assert [s.attributes["traceroot.trace.session_id"] for s in agents] == [
+        agent.agent_id,
+        agent.agent_id,
+        "caller",
+    ]
+    for root in agents:
+        meta = json.loads(str(root.attributes["traceroot.span.metadata"]))
+        assert meta["agent_id"] == agent.agent_id
+        assert meta["source"] == "camel"
+        (model,) = [
+            s
+            for s in spans
+            if s.parent and s.parent.span_id == root.context.span_id
+        ]
+        assert model.attributes["traceroot.span.type"] == "llm"
+        assert (
+            model.attributes["traceroot.span.output"]
+            == root.attributes["traceroot.span.output"]
+        )
+
+    # Interleave two lazy streams. Neither may inherit the other's parent.
+    exporter.clear()
+    with patch(
+        "httpx.AsyncHTTPTransport.handle_async_request",
+        side_effect=[_stream_response(_completion(x)) for x in ("A", "B")],
+    ):
+        with traceroot.using_attributes(session_id="first"):
+            left = await _agent(True).astep("Left")
+        right = await _agent(True).astep("Right")
+        iterator = aiter(left)
+        await anext(iterator)
+        await right
+        async for _ in iterator:
+            pass
+    traceroot.flush()
+    right_model, right_agent, left_model, left_agent = (
+        exporter.get_finished_spans()
+    )
+    for model, root in ((right_model, right_agent), (left_model, left_agent)):
+        assert root.parent is None
+        assert model.parent and model.parent.span_id == root.context.span_id
+        assert (
+            model.attributes["traceroot.span.output"]
+            == root.attributes["traceroot.span.output"]
+        )
+    assert right_agent.attributes["traceroot.span.output"] == "B"
+    assert left_agent.attributes["traceroot.span.output"] == "A"
+    assert left_agent.attributes["traceroot.trace.session_id"] == "first"
+
+
+async def _check_providers(exporter: "InMemorySpanExporter") -> None:
+    import boto3
+    import traceroot
+    from botocore.stub import Stubber
+
+    from camel.agents import ChatAgent
+    from camel.models import AnthropicModel, CohereModel
+    from camel.models.aws_bedrock_converse_model import AWSBedrockConverseModel
+    from camel.models.stub_model import StubTokenCounter
+    from camel.types import ModelType
+
+    traceroot.initialize(
+        integrations=[
+            traceroot.Integration.OPENAI,
+            traceroot.Integration.BEDROCK,
+        ]
+    )
+
+    async def check(model, native: bool = False) -> None:
+        agent = ChatAgent(model=model)
+        assert agent.step("Hello").msg.content == "Hi"
+        assert (await agent.astep("Again")).msg.content == "Hi"
+        traceroot.flush()
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 4, [s.name for s in spans]
+        for llm, root in (spans[:2], spans[2:]):
+            assert llm.parent and llm.parent.span_id == root.context.span_id
+            if native:
+                assert llm.attributes["openinference.span.kind"] == "LLM"
+            else:
+                assert llm.attributes["traceroot.span.type"] == "llm"
+                assert llm.attributes["traceroot.span.output"] == "Hi"
+                assert "Hello" in str(llm.attributes["traceroot.span.input"])
+        exporter.clear()
+
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Hi"}],
+    }
+    for backend, model_type, reply in (
+        (
+            CohereModel,
+            ModelType.COHERE_COMMAND_R,
+            {
+                "id": "response",
+                "message": message,
+                "finish_reason": "COMPLETE",
+                "usage": {"tokens": {"input_tokens": 4, "output_tokens": 1}},
+            },
+        ),
+        (
+            AnthropicModel,
+            ModelType.CLAUDE_HAIKU_4_5,
+            {
+                **message,
+                "id": "msg_test",
+                "type": "message",
+                "model": "claude-haiku-4-5",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 4, "output_tokens": 1},
+            },
+        ),
+    ):
+        with (
+            patch(
+                "httpx.HTTPTransport.handle_request",
+                return_value=httpx.Response(200, json=reply),
+            ),
+            patch(
+                "httpx.AsyncHTTPTransport.handle_async_request",
+                return_value=httpx.Response(200, json=reply),
+            ),
+        ):
+            await check(
+                backend(
+                    model_type,
+                    api_key="test",
+                    token_counter=StubTokenCounter(),
+                )
+            )
+
+    client = boto3.client(
+        "bedrock-runtime",
+        region_name="us-east-1",
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+    with Stubber(client) as stub:
+        for _ in range(2):
+            stub.add_response(
+                "converse",
+                {
+                    "output": {
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"text": "Hi"}],
+                        }
+                    },
+                    "stopReason": "end_turn",
+                    "metrics": {"latencyMs": 2},
+                    "usage": {
+                        "inputTokens": 4,
+                        "outputTokens": 1,
+                        "totalTokens": 5,
+                    },
+                },
+            )
+        await check(
+            AWSBedrockConverseModel(
+                ModelType.AWS_CLAUDE_3_HAIKU,
+                region_name="us-east-1",
+                bedrock_client=client,
+                token_counter=StubTokenCounter(),
+            ),
+            native=True,
+        )
 
 
 if __name__ == "__main__":
@@ -321,6 +756,14 @@ if __name__ == "__main__":
     ):
         if scenario == "tools":
             _check_tools(sink)
+        elif scenario == "paths":
+            asyncio.run(_check_paths(sink))
+        elif scenario == "close":
+            asyncio.run(_check_close(sink))
+        elif scenario == "providers":
+            asyncio.run(_check_providers(sink))
+        elif scenario == "sessions":
+            asyncio.run(_check_sessions(sink))
         elif scenario == "outcomes":
             _check_outcomes(sink)
         else:

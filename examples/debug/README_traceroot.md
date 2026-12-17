@@ -44,6 +44,30 @@ A typical run makes two billable OpenAI requests. The script initializes
 traceroot with `Integration.OPENAI` before calling the agent and calls
 `traceroot.flush()` before exit.
 
+## Other model backends
+
+Initialize traceroot once, before creating the model clients. Enable the
+integrations for the clients you use. For example, to trace both OpenAI
+and AWS Bedrock Converse requests, use
+
+```python
+import traceroot
+
+traceroot.initialize(
+    integrations=[traceroot.Integration.OPENAI, traceroot.Integration.BEDROCK]
+)
+```
+
+OpenAI-compatible backends that use the OpenAI client need
+`Integration.OPENAI` for native request details. For Bedrock Converse
+using boto3, use `Integration.BEDROCK`. If the SDK does not create an LLM
+span, CAMEL records a model span with the messages and response instead.
+This covers Cohere, which has no integration in traceroot 0.5.2, and
+Anthropic when `Integration.ANTHROPIC` cannot instrument the client.
+For example, OpenInference's Anthropic instrumentor 3.4.2 requires
+`anthropic>=1.8.0`, while CAMEL uses `anthropic>=0.89,<0.90`.
+Keep CAMEL's dependency constraints in place.
+
 ## What gets captured
 
 Open **Tracing → Traces** in the project that owns the key. CAMEL captures
@@ -52,15 +76,24 @@ requests. Model requests and the tools CAMEL runs in response appear as
 siblings under the agent. A tool that raises an exception is marked
 `ERROR` even if the agent recovers.
 
+Both `step()` and `astep()` group turns by the agent's `agent_id`. To
+share a session across agents, wrap calls in
+`with traceroot.using_attributes(session_id="conversation-1"):`.
+The agent ID remains available in the span metadata.
+
+For streaming, finish iterating before calling `traceroot.flush()`.
+If you stop early, call `response.close()` or `await response.aclose()`
+in a `finally` block to close the stream and its spans immediately.
+
 The agent span records a single answer as text or multiple answers as
 an ordered JSON array. When CAMEL terminates a step, the span metadata
 includes `termination_reasons`. A timeout or `max_tokens_exceeded` marks
 the step as `ERROR` without a final answer.
 
 With `mask_tool_output=True`, CAMEL hides tool results and replaces
-failure details with `Tool execution failed` in the tool span and the
-next model request. Tool arguments remain visible. Use sample data and
-keep credentials out of prompts and tool payloads.
+failure details with `Tool execution failed` in CAMEL's warning log, the
+tool span and the next model request. Tool arguments remain visible.
+Use sample data and keep credentials out of prompts and tool payloads.
 
 Expand **ChatAgent.step** to compare the tool result with the final answer.
 The example checks that both equal `224102`.

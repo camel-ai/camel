@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from types import GeneratorType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional, Tuple
 
@@ -25,6 +26,15 @@ if TYPE_CHECKING:
     from camel.responses import ChatAgentResponse
 
 logger = get_logger(__name__)
+
+
+async def close_async_stream(stream: Any) -> None:
+    """Close async generators and SDK streams exposing aclose or close."""
+    close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 def _is_cumulative(contents: list[str]) -> bool:
