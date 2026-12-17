@@ -1791,6 +1791,209 @@ def test_response_words_termination(step_call_count=3):
         ), f"Error in calling round {i + 1}"
 
 
+def _make_mock_completion(content: str) -> ChatCompletion:
+    rsp = deepcopy(model_backend_rsp_base)
+    rsp.choices[0].message.content = content
+    return rsp
+
+
+def test_response_terminator_continuation_keeps_partial_answers():
+    model = ModelFactory.create(ModelPlatformType.OPENAI, ModelType.STUB)
+    agent = ChatAgent(
+        system_message="You are helpful.",
+        model=model,
+        response_terminators=[
+            ResponseWordsTerminator(words_dict={"goodbye": 1})
+        ],
+        max_iteration=5,
+    )
+    agent.model_backend.run = MagicMock(
+        side_effect=[
+            _make_mock_completion("Part 1."),
+            _make_mock_completion("Part 2."),
+            _make_mock_completion("Part 3. goodbye"),
+        ]
+    )
+
+    response = agent.step("Write the answer in parts.")
+
+    assert response.terminated
+    assert response.msg.content == "Part 3. goodbye"
+    assert agent.model_backend.run.call_count == 3
+
+    second_req = [
+        (m["role"], m["content"])
+        for m in agent.model_backend.run.call_args_list[1].args[0]
+    ]
+    assert second_req == [
+        ("system", "You are helpful."),
+        ("user", "Write the answer in parts."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+    ]
+
+    third_req = [
+        (m["role"], m["content"])
+        for m in agent.model_backend.run.call_args_list[2].args[0]
+    ]
+    assert third_req == [
+        ("system", "You are helpful."),
+        ("user", "Write the answer in parts."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+        ("assistant", "Part 2."),
+        ("user", "Please continue."),
+    ]
+
+    history = [(m["role"], m["content"]) for m in agent.chat_history]
+    assert history == [
+        ("system", "You are helpful."),
+        ("user", "Write the answer in parts."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+        ("assistant", "Part 2."),
+        ("user", "Please continue."),
+        ("assistant", "Part 3. goodbye"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_response_terminator_continuation_keeps_partial_answers_async():
+    model = ModelFactory.create(ModelPlatformType.OPENAI, ModelType.STUB)
+    agent = ChatAgent(
+        system_message="You are helpful.",
+        model=model,
+        response_terminators=[
+            ResponseWordsTerminator(words_dict={"goodbye": 1})
+        ],
+        max_iteration=5,
+    )
+    agent.model_backend.arun = AsyncMock(
+        side_effect=[
+            _make_mock_completion("Part 1."),
+            _make_mock_completion("Part 2."),
+            _make_mock_completion("Part 3. goodbye"),
+        ]
+    )
+
+    response = await agent.astep("Write the answer in parts.")
+
+    assert response.terminated
+    assert response.msg.content == "Part 3. goodbye"
+    assert agent.model_backend.arun.call_count == 3
+
+    second_req = [
+        (m["role"], m["content"])
+        for m in agent.model_backend.arun.call_args_list[1].args[0]
+    ]
+    assert second_req == [
+        ("system", "You are helpful."),
+        ("user", "Write the answer in parts."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+    ]
+
+    third_req = [
+        (m["role"], m["content"])
+        for m in agent.model_backend.arun.call_args_list[2].args[0]
+    ]
+    assert third_req == [
+        ("system", "You are helpful."),
+        ("user", "Write the answer in parts."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+        ("assistant", "Part 2."),
+        ("user", "Please continue."),
+    ]
+
+    history = [(m["role"], m["content"]) for m in agent.chat_history]
+    assert history == [
+        ("system", "You are helpful."),
+        ("user", "Write the answer in parts."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+        ("assistant", "Part 2."),
+        ("user", "Please continue."),
+        ("assistant", "Part 3. goodbye"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_response_terminator_single_turn_no_duplicate_memory():
+    sync_agent = ChatAgent(
+        system_message="You are helpful.",
+        model=ModelFactory.create(ModelPlatformType.OPENAI, ModelType.STUB),
+        response_terminators=[
+            ResponseWordsTerminator(words_dict={"goodbye": 1})
+        ],
+        max_iteration=5,
+    )
+    sync_agent.model_backend.run = MagicMock(
+        return_value=_make_mock_completion("Done. goodbye")
+    )
+
+    sync_resp = sync_agent.step("Finish immediately.")
+    assert sync_resp.terminated
+    assert sync_agent.model_backend.run.call_count == 1
+    assert [(m["role"], m["content"]) for m in sync_agent.chat_history] == [
+        ("system", "You are helpful."),
+        ("user", "Finish immediately."),
+        ("assistant", "Done. goodbye"),
+    ]
+
+    async_agent = ChatAgent(
+        system_message="You are helpful.",
+        model=ModelFactory.create(ModelPlatformType.OPENAI, ModelType.STUB),
+        response_terminators=[
+            ResponseWordsTerminator(words_dict={"goodbye": 1})
+        ],
+        max_iteration=5,
+    )
+    async_agent.model_backend.arun = AsyncMock(
+        return_value=_make_mock_completion("Done. goodbye")
+    )
+
+    async_resp = await async_agent.astep("Finish immediately.")
+    assert async_resp.terminated
+    assert async_agent.model_backend.arun.call_count == 1
+    assert [(m["role"], m["content"]) for m in async_agent.chat_history] == [
+        ("system", "You are helpful."),
+        ("user", "Finish immediately."),
+        ("assistant", "Done. goodbye"),
+    ]
+
+
+def test_response_terminator_max_iteration_no_duplicate_or_trailing_prompt():
+    model = ModelFactory.create(ModelPlatformType.OPENAI, ModelType.STUB)
+    agent = ChatAgent(
+        system_message="You are helpful.",
+        model=model,
+        response_terminators=[
+            ResponseWordsTerminator(words_dict={"goodbye": 1})
+        ],
+        max_iteration=2,
+    )
+    agent.model_backend.run = MagicMock(
+        side_effect=[
+            _make_mock_completion("Part 1."),
+            _make_mock_completion("Part 2."),
+        ]
+    )
+
+    response = agent.step("Keep going.")
+
+    assert not response.terminated
+    assert response.msg.content == "Part 2."
+    assert agent.model_backend.run.call_count == 2
+    assert [(m["role"], m["content"]) for m in agent.chat_history] == [
+        ("system", "You are helpful."),
+        ("user", "Keep going."),
+        ("assistant", "Part 1."),
+        ("user", "Please continue."),
+        ("assistant", "Part 2."),
+    ]
+
+
 def test_chat_agent_vision(step_call_count=3):
     system_message = BaseMessage(
         role_name="assistant",
