@@ -3154,6 +3154,10 @@ class ChatAgent(BaseAgent):
                     )
                     break
 
+                # Record the partial assistant response before prompting to
+                # continue so the model sees its own output in the next turn
+                self._record_final_output(response.output_messages)
+
                 # Add a continuation prompt to memory as a user message
                 continue_message = BaseMessage(
                     role_name="user",
@@ -3461,6 +3465,10 @@ class ChatAgent(BaseAgent):
                         "termination signal"
                     )
                     break
+
+                # Record the partial assistant response before prompting to
+                # continue so the model sees its own output in the next turn
+                self._record_final_output(response.output_messages)
 
                 # Add a continuation prompt to memory as a user message
                 continue_message = BaseMessage(
