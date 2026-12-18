@@ -28,6 +28,7 @@ from typing import (
 from pydantic import BaseModel
 
 from camel.types import ChatCompletion, ChatCompletionChunk
+from camel.utils.stream_utils import close_async_stream
 
 
 @dataclass
@@ -352,13 +353,18 @@ def iter_response_events_to_chat_chunks(
 ) -> Generator[ChatCompletionChunk, None, None]:
     state = _ResponsesStreamState()
 
-    for event in event_stream:
-        yield from _process_response_stream_event(
-            event=event,
-            state=state,
-            model=model,
-            on_response_completed=on_response_completed,
-        )
+    try:
+        for event in event_stream:
+            yield from _process_response_stream_event(
+                event=event,
+                state=state,
+                model=model,
+                on_response_completed=on_response_completed,
+            )
+    finally:
+        close = getattr(event_stream, "close", None)
+        if callable(close):
+            close()
 
     # Safety fallback for abnormal stream termination.
     if not state.has_finish_reason:
@@ -378,14 +384,17 @@ async def aiter_response_events_to_chat_chunks(
 ) -> AsyncGenerator[ChatCompletionChunk, None]:
     state = _ResponsesStreamState()
 
-    async for event in event_stream:
-        for chunk in _process_response_stream_event(
-            event=event,
-            state=state,
-            model=model,
-            on_response_completed=on_response_completed,
-        ):
-            yield chunk
+    try:
+        async for event in event_stream:
+            for chunk in _process_response_stream_event(
+                event=event,
+                state=state,
+                model=model,
+                on_response_completed=on_response_completed,
+            ):
+                yield chunk
+    finally:
+        await close_async_stream(event_stream)
 
     if not state.has_finish_reason:
         yield _build_chat_completion_chunk(
