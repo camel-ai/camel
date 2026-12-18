@@ -145,6 +145,8 @@ async def _check_direct_model(
     from opentelemetry import trace  # type: ignore[import]
     from pydantic import BaseModel
 
+    from camel.utils import get_traceroot_status, is_traceroot_available
+
     class Answer(BaseModel):
         value: str
 
@@ -226,6 +228,8 @@ async def _check_direct_model(
                     assert result.choices[0].message.content == answer
 
             traceroot.flush()
+            assert is_traceroot_available()
+            assert get_traceroot_status()["reason"] == "ready"
             (span,) = [
                 item
                 for item in exporter.get_finished_spans()

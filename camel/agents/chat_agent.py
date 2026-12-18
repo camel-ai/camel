@@ -1301,6 +1301,7 @@ class ChatAgent(BaseAgent):
         if traceroot.update_span is None:
             return
         try:
+            traceroot.get_client()
             traceroot.sdk.update_current_trace(session_id=session_id)
         except Exception:
             logger.warning("Failed to update traceroot session", exc_info=True)
@@ -1370,7 +1371,7 @@ class ChatAgent(BaseAgent):
     ) -> Any:
         from opentelemetry import trace
 
-        traceroot.sdk.get_client()
+        traceroot.get_client()
         # use_span handles exceptions during iteration. A caller closing
         # the generator between chunks is a normal exit.
         span = trace.get_tracer(__name__).start_span(
