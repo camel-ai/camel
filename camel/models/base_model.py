@@ -15,6 +15,7 @@ import abc
 import inspect
 import os
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from contextvars import ContextVar
 from typing import (
     Any,
@@ -34,7 +35,7 @@ from openai.lib.streaming.chat import (
 )
 from pydantic import BaseModel
 
-from camel.logger import get_logger as camel_get_logger
+from camel.logger import get_logger
 from camel.messages import OpenAIMessage
 from camel.types import (
     ChatCompletion,
@@ -49,42 +50,58 @@ from camel.utils import (
     get_current_agent_session_id,
     update_langfuse_trace,
 )
+from camel.utils.commons import safe_model_dump
+from camel.utils.stream_utils import close_async_stream
+from camel.utils.traceroot import (
+    ModelTrace,
+    TracedAsyncChatCompletionStreamManager,
+    TracedChatCompletionStreamManager,
+    model_trace,
+)
 
-if os.environ.get("TRACEROOT_ENABLED", "False").lower() == "true":
-    try:
-        from traceroot import get_logger  # type: ignore[import]
-        from traceroot import trace as observe  # type: ignore[import]
-
-        logger = get_logger('base_model')
-    except ImportError:
-        from camel.utils import observe
-
-        logger = camel_get_logger('base_model')
-else:
-    from camel.utils import observe
-
-    logger = camel_get_logger('base_model')
+logger = get_logger('base_model')
 
 
 class _StreamLogger:
     r"""Base for stream logging wrappers."""
 
-    def __init__(self, log_path: Optional[str], log_enabled: bool):
+    def __init__(
+        self,
+        log_path: Optional[str],
+        log_enabled: bool,
+        request: Optional[ModelTrace],
+    ):
         self._log_path = log_path
         self._log_enabled = log_enabled
         self._id = self._model = self._content = ""
         self._finish_reason: Optional[str] = None
         self._usage: Optional[Dict[str, Any]] = None
         self._logged = False
+        self._closed = False
+        self._trace = request
+
+    def _trace_operation(self):
+        if self._trace:
+            return self._trace.activate()
+        return nullcontext()
+
+    def _finish(self) -> None:
+        if self._trace:
+            self._trace.finish(output=self._content, usage=self._usage)
+        self._log()
 
     def _collect(self, chunk: ChatCompletionChunk) -> None:
+        if self._trace and not self._trace.captured:
+            try:
+                self._trace.collect_tool_calls(chunk)
+            except (AttributeError, TypeError):
+                logger.debug(
+                    "Unable to capture streamed tool calls", exc_info=True
+                )
         self._id = self._id or getattr(chunk, 'id', '')
         self._model = self._model or getattr(chunk, 'model', '')
         if chunk.usage:
-            u = chunk.usage
-            self._usage = (
-                u.model_dump() if hasattr(u, 'model_dump') else u.dict()
-            )
+            self._usage = safe_model_dump(chunk.usage)
         if chunk.choices:
             choice = chunk.choices[0]
             if choice.delta and choice.delta.content:
@@ -129,8 +146,9 @@ class _SyncStreamWrapper(_StreamLogger):
         ],
         log_path: Optional[str],
         log_enabled: bool,
+        request: Optional[ModelTrace] = None,
     ):
-        super().__init__(log_path, log_enabled)
+        super().__init__(log_path, log_enabled, request)
         self._stream = stream
 
     def __iter__(self):
@@ -138,17 +156,28 @@ class _SyncStreamWrapper(_StreamLogger):
 
     def __next__(self) -> ChatCompletionChunk:
         try:
-            chunk = next(self._stream)
+            with self._trace_operation():
+                chunk = next(self._stream)
             self._collect(chunk)
             return chunk
         except StopIteration:
-            self._log()
+            self._finish()
             raise
 
     def __enter__(self):
         return self
 
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                with self._trace_operation():
+                    self._stream.close()
+            finally:
+                self._finish()
+
     def __exit__(self, *_):
+        self.close()
         return False
 
     def __del__(self):
@@ -166,8 +195,9 @@ class _AsyncStreamWrapper(_StreamLogger):
         ],
         log_path: Optional[str],
         log_enabled: bool,
+        request: Optional[ModelTrace] = None,
     ):
-        super().__init__(log_path, log_enabled)
+        super().__init__(log_path, log_enabled, request)
         self._stream = stream
 
     def __aiter__(self):
@@ -175,17 +205,28 @@ class _AsyncStreamWrapper(_StreamLogger):
 
     async def __anext__(self) -> ChatCompletionChunk:
         try:
-            chunk = await self._stream.__anext__()
+            with self._trace_operation():
+                chunk = await self._stream.__anext__()
             self._collect(chunk)
             return chunk
         except StopAsyncIteration:
-            self._log()
+            self._finish()
             raise
 
     async def __aenter__(self):
         return self
 
+    async def aclose(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                with self._trace_operation():
+                    await close_async_stream(self._stream)
+            finally:
+                self._finish()
+
     async def __aexit__(self, *_):
+        await self.aclose()
         return False
 
     def __del__(self):
@@ -836,7 +877,6 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
         """
         pass
 
-    @observe()
     def run(
         self,
         messages: List[OpenAIMessage],
@@ -882,7 +922,9 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
         )
         log_request_synced_token = self._log_request_synced_context.set(False)
         try:
-            result = self._run(messages, response_format, tools)
+            request = model_trace(self.model_type, messages)
+            with request.activate() if request else nullcontext():
+                result = self._run(messages, response_format, tools)
             final_log_path = self._log_path_context.get() or final_log_path
         finally:
             if (
@@ -905,13 +947,16 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
         # For streaming responses, wrap with logging; otherwise log immediately
         if isinstance(result, Stream) or inspect.isgenerator(result):
             return _SyncStreamWrapper(  # type: ignore[return-value]
-                result, final_log_path, self._log_enabled
+                result, final_log_path, self._log_enabled, request
             )
+        if request and isinstance(result, ChatCompletion):
+            request.finish(result)
         if final_log_path:
             self._log_response(final_log_path, result)
+        if request and isinstance(result, ChatCompletionStreamManager):
+            return TracedChatCompletionStreamManager(result, request)
         return result
 
-    @observe()
     async def arun(
         self,
         messages: List[OpenAIMessage],
@@ -957,7 +1002,9 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
         )
         log_request_synced_token = self._log_request_synced_context.set(False)
         try:
-            result = await self._arun(messages, response_format, tools)
+            request = model_trace(self.model_type, messages)
+            with request.activate() if request else nullcontext():
+                result = await self._arun(messages, response_format, tools)
             final_log_path = self._log_path_context.get() or final_log_path
         finally:
             if (
@@ -980,10 +1027,14 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
         # For streaming responses, wrap with logging; otherwise log immediately
         if isinstance(result, AsyncStream) or inspect.isasyncgen(result):
             return _AsyncStreamWrapper(  # type: ignore[return-value]
-                result, final_log_path, self._log_enabled
+                result, final_log_path, self._log_enabled, request
             )
+        if request and isinstance(result, ChatCompletion):
+            request.finish(result)
         if final_log_path:
             self._log_response(final_log_path, result)
+        if request and isinstance(result, AsyncChatCompletionStreamManager):
+            return TracedAsyncChatCompletionStreamManager(result, request)
         return result
 
     def count_tokens_from_messages(self, messages: List[OpenAIMessage]) -> int:

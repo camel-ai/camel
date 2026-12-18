@@ -406,6 +406,15 @@ def to_pascal(snake: str) -> str:
     )
 
 
+def safe_model_dump(model: Any) -> Dict[str, Any]:
+    r"""Serialize a Pydantic model using its v2 or v1 API."""
+    if hasattr(model, "model_dump"):
+        return model.model_dump()
+    if hasattr(model, "dict"):
+        return model.dict()
+    raise TypeError("The object is not a Pydantic model")
+
+
 def get_pydantic_major_version() -> int:
     r"""Get the major version of Pydantic.
 
