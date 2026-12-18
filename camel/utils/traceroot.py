@@ -11,7 +11,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
-"""Optional traceroot integration for CAMEL agents and model requests."""
+"""Trace CAMEL agent steps, LLM calls, and tool calls with traceroot.
+
+## Quick start
+
+Use Python 3.11 or later. From the CAMEL repository root, install CAMEL
+and the [traceroot Python SDK](https://traceroot.ai/docs/tracing/python-sdk).
+Set the variables before importing CAMEL. Langfuse takes precedence if
+both integrations are enabled.
+
+```bash
+pip install -e . 'traceroot==0.5.2'
+export TRACEROOT_ENABLED=true
+export LANGFUSE_ENABLED=false
+export TRACEROOT_API_KEY="your-project-api-key"
+export OPENAI_API_KEY="your-openai-api-key"
+```
+
+Use a project API key from [traceroot Cloud](https://app.traceroot.ai)
+and an OpenAI API key with access to GPT-5.4 mini.
+
+For [self-hosting](https://traceroot.ai/docs/developer/self-hosting),
+use a key from your instance and set `TRACEROOT_HOST_URL` to its API
+origin, such as `http://localhost:8000`, without `/api/v1`.
+
+With tracing enabled, `ModelFactory.create()` initializes traceroot from
+the environment. To instrument the OpenAI client, call
+`configure_traceroot` before creating the first model or agent.
+
+```python
+import traceroot
+
+from camel.agents import ChatAgent
+from camel.types import ModelPlatformType, ModelType
+from camel.utils import configure_traceroot, get_traceroot_status
+
+if __name__ == "__main__":
+    configure_traceroot(integrations=["openai"])
+    print(get_traceroot_status()["reason"])
+    try:
+        agent = ChatAgent(
+            model=(ModelPlatformType.OPENAI, ModelType.GPT_5_4_MINI)
+        )
+        print(agent.step("What is 2 + 3?").msg.content)
+    finally:
+        traceroot.flush()
+```
+
+The script prints `ready` when the client is configured, then prints the
+model response. To verify the trace, open **Tracing → Traces** in your
+project and expand `ChatAgent.step` to inspect the LLM span.
+"""
 
 from __future__ import annotations
 
@@ -78,20 +128,19 @@ def configure_traceroot(
 ) -> None:
     r"""Configure traceroot for CAMEL models at application startup.
 
-    Set ``TRACEROOT_ENABLED=true`` before importing CAMEL and configure
-    the SDK before creating model clients. The first SDK initialization
-    determines its configuration. Arguments override the corresponding
-    environment settings.
+    Set `TRACEROOT_ENABLED=true` before importing CAMEL. On the first
+    initialization, arguments override the corresponding environment
+    variables. Later calls reuse the existing SDK client.
 
     Args:
-        api_key (Optional[str]): Project API key. Defaults to
-            ``TRACEROOT_API_KEY``.
-        host_url (Optional[str]): API origin. Defaults to
-            ``TRACEROOT_HOST_URL`` or the SDK's cloud origin.
-        enabled (Optional[bool]): Enable the SDK's exporter. Defaults to the
-            startup value of ``TRACEROOT_ENABLED``.
-        integrations (Optional[list[str]]): SDK integrations to initialize,
-            such as ``["openai"]`` or ``["bedrock"]``.
+        api_key (Optional[str]): Project API key. If omitted, the SDK
+            reads `TRACEROOT_API_KEY`.
+        host_url (Optional[str]): API origin. If omitted, the SDK uses
+            `TRACEROOT_HOST_URL` or `https://app.traceroot.ai`.
+        enabled (Optional[bool]): Enable span export. If omitted, CAMEL
+            uses the value of `TRACEROOT_ENABLED` at import time.
+        integrations (Optional[list[str]]): SDK integrations to enable,
+            such as `["openai"]` or `["bedrock"]`.
     """
     global _client
     if _langfuse_enabled:
