@@ -31,7 +31,7 @@ import threading
 import time
 import uuid
 import warnings
-from contextlib import AsyncExitStack, ExitStack, aclosing, nullcontext
+from contextlib import aclosing
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
@@ -118,6 +118,8 @@ from camel.utils.stream_utils import close_async_stream
 from camel.utils.tool_result import ToolResult
 
 if TYPE_CHECKING:
+    from opentelemetry.context import Context  # type: ignore[import]
+
     from camel.terminators import ResponseTerminator
 
 logger = get_logger(__name__)
@@ -1310,12 +1312,26 @@ class ChatAgent(BaseAgent):
         )
 
     def _agent_trace_metadata(self) -> Dict[str, Any]:
-        return {
+        metadata: Dict[str, Any] = {
             "source": "camel",
             "agent_id": self.agent_id,
             "agent_type": "camel_chat_agent",
             "model_type": str(self.model_type),
         }
+        # Explicit span metadata takes precedence over context attributes
+        # during ingestion. Keep caller metadata and tags alongside CAMEL's.
+        attributes = traceroot.context_attributes()
+        caller_metadata = attributes.get("metadata")
+        if caller_metadata is not None:
+            if isinstance(caller_metadata, str):
+                try:
+                    caller_metadata = json.loads(caller_metadata)
+                except ValueError:
+                    pass
+            metadata["metadata"] = caller_metadata
+        if "tag.tags" in attributes:
+            metadata["tag.tags"] = attributes["tag.tags"]
+        return metadata
 
     def _finish_agent_trace(
         self, response: ChatAgentResponse, deltas: Optional[List[str]] = None
@@ -1359,7 +1375,10 @@ class ChatAgent(BaseAgent):
         # the generator between chunks is a normal exit.
         span = trace.get_tracer(__name__).start_span(
             name,
-            attributes={"traceroot.span.type": "agent"},
+            attributes={
+                **traceroot.context_attributes(),
+                "traceroot.span.type": "agent",
+            },
             record_exception=False,
             set_status_on_exception=False,
         )
@@ -1372,18 +1391,23 @@ class ChatAgent(BaseAgent):
         stream: Generator[ChatAgentResponse, None, None],
         message: Union[BaseMessage, str],
         session_id: str,
+        caller_context: "Context",
     ) -> Generator[ChatAgentResponse, None, None]:
         from opentelemetry import trace
 
         # Only make the agent current while advancing the iterator. The
         # caller may interleave other agents between two chunks.
-        span = self._start_stream_trace("ChatAgent.step", message, session_id)
+        with traceroot.use_context(caller_context):
+            span = self._start_stream_trace(
+                "ChatAgent.step", message, session_id
+            )
         deltas: List[str] = []
         last = None
         with span:
             try:
                 while True:
                     with (
+                        traceroot.use_context(caller_context),
                         traceroot.use_session(session_id),
                         trace.use_span(span),
                     ):
@@ -1401,7 +1425,11 @@ class ChatAgent(BaseAgent):
                         deltas.append(chunk.msgs[0].content)
                     yield chunk
             finally:
-                with traceroot.use_session(session_id), trace.use_span(span):
+                with (
+                    traceroot.use_context(caller_context),
+                    traceroot.use_session(session_id),
+                    trace.use_span(span),
+                ):
                     stream.close()
 
     async def _trace_astream(
@@ -1409,16 +1437,21 @@ class ChatAgent(BaseAgent):
         stream: AsyncGenerator[ChatAgentResponse, None],
         message: Union[BaseMessage, str],
         session_id: str,
+        caller_context: "Context",
     ) -> AsyncGenerator[ChatAgentResponse, None]:
         from opentelemetry import trace
 
-        span = self._start_stream_trace("ChatAgent.astep", message, session_id)
+        with traceroot.use_context(caller_context):
+            span = self._start_stream_trace(
+                "ChatAgent.astep", message, session_id
+            )
         deltas: List[str] = []
         last = None
         with span:
             try:
                 while True:
                     with (
+                        traceroot.use_context(caller_context),
                         traceroot.use_session(session_id),
                         trace.use_span(span),
                     ):
@@ -1436,7 +1469,11 @@ class ChatAgent(BaseAgent):
                         deltas.append(chunk.msgs[0].content)
                     yield chunk
             finally:
-                with traceroot.use_session(session_id), trace.use_span(span):
+                with (
+                    traceroot.use_context(caller_context),
+                    traceroot.use_session(session_id),
+                    trace.use_span(span),
+                ):
                     await stream.aclose()
 
     def _save_tool_output_log(
@@ -3124,7 +3161,10 @@ class ChatAgent(BaseAgent):
             generator = self._stream(input_message, response_format)
             if traceroot.update_span is not None:
                 generator = self._trace_stream(
-                    generator, input_message, session_id
+                    generator,
+                    input_message,
+                    session_id,
+                    traceroot.capture_context(),
                 )
             return StreamingChatAgentResponse(generator)
 
@@ -3465,7 +3505,10 @@ class ChatAgent(BaseAgent):
             generator = self._astream(input_message, response_format)
             if traceroot.update_span is not None:
                 generator = self._trace_astream(
-                    generator, input_message, session_id
+                    generator,
+                    input_message,
+                    session_id,
+                    traceroot.capture_context(),
                 )
             return AsyncStreamingChatAgentResponse(generator)
 
@@ -4821,15 +4864,7 @@ class ChatAgent(BaseAgent):
                 request_token_usage = self._create_token_usage_tracker()
                 # Handle structured output stream (ChatCompletionStreamManager)
                 # This catches context managers that aren't iterators
-                # Structured streams defer the actual API call to __enter__.
-                with ExitStack() as stack:
-                    request = traceroot.model_trace(
-                        self.model_type, openai_messages
-                    )
-                    with request.activate() if request else nullcontext():
-                        stream = stack.enter_context(response)  # type: ignore[arg-type]
-                    if request:
-                        stack.callback(request.finish)
+                with response as stream:  # type: ignore[union-attr]
                     parsed_object = None
 
                     for event in stream:
@@ -4861,8 +4896,6 @@ class ChatAgent(BaseAgent):
                     # Get final completion and record final message
                     try:
                         final_completion = stream.get_final_completion()
-                        if request:
-                            request.finish(final_completion)
                         final_content = (
                             final_completion.choices[0].message.content or ""
                         )
@@ -5864,14 +5897,7 @@ class ChatAgent(BaseAgent):
                 # Handle structured output stream
                 # (AsyncChatCompletionStreamManager)
                 # Catches async context managers that aren't async iterators
-                async with AsyncExitStack() as stack:
-                    request = traceroot.model_trace(
-                        self.model_type, openai_messages
-                    )
-                    with request.activate() if request else nullcontext():
-                        stream = await stack.enter_async_context(response)  # type: ignore[arg-type]
-                    if request:
-                        stack.callback(request.finish)
+                async with response as stream:  # type: ignore[union-attr]
                     parsed_object = None
 
                     async for event in stream:
@@ -5903,8 +5929,6 @@ class ChatAgent(BaseAgent):
                     # Get final completion and record final message
                     try:
                         final_completion = await stream.get_final_completion()
-                        if request:
-                            request.finish(final_completion)
                         final_content = (
                             final_completion.choices[0].message.content or ""
                         )

@@ -15,14 +15,16 @@
 """Provider fixtures and fallback checks for the traceroot subprocesses."""
 
 import json
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import httpx
+import pytest
 
 if TYPE_CHECKING:
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # type: ignore[import]
         InMemorySpanExporter,
     )
 
@@ -114,20 +116,351 @@ def _stream_response(
     )
 
 
-def _agent(stream: bool, **kwargs):
-    from camel.agents import ChatAgent
+def _model(stream: bool):
     from camel.models import OpenAIModel
     from camel.models.stub_model import StubTokenCounter
     from camel.types import ModelType
 
-    return ChatAgent(
-        model=OpenAIModel(
-            ModelType.GPT_5_4_MINI,
-            model_config_dict={"stream": stream},
-            token_counter=StubTokenCounter(),
-        ),
-        **kwargs,
+    return OpenAIModel(
+        ModelType.GPT_5_4_MINI,
+        model_config_dict={"stream": stream},
+        token_counter=StubTokenCounter(),
     )
+
+
+def _agent(stream: bool, **kwargs):
+    from camel.agents import ChatAgent
+
+    return ChatAgent(model=_model(stream), **kwargs)
+
+
+async def _check_direct_model(
+    exporter: "InMemorySpanExporter", *, native: bool = False
+) -> None:
+    import traceroot  # type: ignore[import]
+    from openai.lib.streaming.chat import (
+        AsyncChatCompletionStreamManager,
+        ChatCompletionStreamManager,
+    )
+    from opentelemetry import trace  # type: ignore[import]
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        value: str
+
+    if native:
+        traceroot.initialize(integrations=[traceroot.Integration.OPENAI])
+
+    # The fallback path must also work with only the environment configured.
+    for asynchronous in (False, True):
+        transport = (
+            "httpx.AsyncHTTPTransport.handle_async_request"
+            if asynchronous
+            else "httpx.HTTPTransport.handle_request"
+        )
+        for stream, structured in (
+            (False, False),
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            model = _model(stream)
+            answer = '{"value":"ok"}' if structured else "Done"
+            reply = _completion(answer)
+            messages = [{"role": "user", "content": "Answer"}]
+            response_format = Answer if structured else None
+            exporter.clear()
+            with patch(
+                transport,
+                return_value=_stream_response(reply) if stream else reply,
+            ):
+                with traceroot.using_attributes(
+                    session_id="direct",
+                    user_id="caller",
+                    metadata={"feature": "model"},
+                    tags=["standalone"],
+                ):
+                    result = (
+                        await model.arun(messages, response_format)
+                        if asynchronous
+                        else model.run(messages, response_format)
+                    )
+                if stream:
+                    # A lazy stream belongs to the original caller, even
+                    # when advanced under another trace and context.
+                    with (
+                        traceroot.using_attributes(session_id="unrelated"),
+                        trace.get_tracer(__name__).start_as_current_span(
+                            "unrelated"
+                        ),
+                    ):
+                        if structured:
+                            if asynchronous:
+                                assert isinstance(
+                                    result, AsyncChatCompletionStreamManager
+                                )
+                                async with result as parsed:
+                                    final = await parsed.get_final_completion()
+                            else:
+                                assert isinstance(
+                                    result, ChatCompletionStreamManager
+                                )
+                                with result as sync_parsed:
+                                    final = sync_parsed.get_final_completion()
+                            assert final.choices[0].message.content == answer
+                        else:
+                            chunks = (
+                                [chunk async for chunk in result]
+                                if asynchronous
+                                else list(result)
+                            )
+                            assert (
+                                "".join(
+                                    choice.delta.content or ""
+                                    for chunk in chunks
+                                    for choice in chunk.choices
+                                )
+                                == answer
+                            )
+                else:
+                    assert result.choices[0].message.content == answer
+
+            traceroot.flush()
+            (span,) = [
+                item
+                for item in exporter.get_finished_spans()
+                if item.name != "unrelated"
+            ]
+            assert span.parent is None
+            attributes = span.attributes
+            assert attributes["session.id"] == "direct"
+            assert attributes["user.id"] == "caller"
+            assert json.loads(str(attributes["metadata"])) == {
+                "feature": "model"
+            }
+            assert attributes["tag.tags"] == ("standalone",)
+            if native:
+                assert attributes["openinference.span.kind"] == "LLM"
+                assert "Answer" in str(attributes["input.value"])
+                assert ("ok" if structured else "Done") in str(
+                    attributes["output.value"]
+                )
+            else:
+                assert attributes["traceroot.span.type"] == "llm"
+                assert "Answer" in str(attributes["traceroot.span.input"])
+                assert attributes["traceroot.span.output"] == answer
+                if stream:
+                    usage = json.loads(str(attributes["traceroot.llm.usage"]))
+                    assert usage["total_tokens"] == 5
+
+    if not native:
+        exporter.clear()
+        model = _model(False)
+        with patch.object(model, "_run", side_effect=RuntimeError("failed")):
+            with pytest.raises(RuntimeError, match="failed"):
+                model.run([{"role": "user", "content": "Error"}])
+        traceroot.flush()
+        (span,) = exporter.get_finished_spans()
+        assert span.status.status_code == trace.StatusCode.ERROR
+
+
+async def _check_direct_close(exporter: "InMemorySpanExporter") -> None:
+    import traceroot  # type: ignore[import]
+    from opentelemetry import context, trace  # type: ignore[import]
+    from pydantic import BaseModel
+
+    from camel.types import ChatCompletionChunk
+
+    class Answer(BaseModel):
+        value: str
+
+    traceroot.initialize()
+    for asynchronous in (False, True):
+        transport = (
+            "httpx.AsyncHTTPTransport.handle_async_request"
+            if asynchronous
+            else "httpx.HTTPTransport.handle_request"
+        )
+        for structured in (False, True):
+            response_format = Answer if structured else None
+            first = '{"value":"A' if structured else "A"
+            tail = 'B"}' if structured else "B"
+            model = _model(True)
+            modes = (
+                ("empty", "partial", "error")
+                if structured
+                else ("empty", "partial")
+            )
+            for mode in modes:
+                exporter.clear()
+                reply = _stream_response(
+                    _completion(first), extra_deltas=({"content": tail},)
+                )
+                messages = [{"role": "user", "content": "Answer"}]
+                with (
+                    patch(transport, return_value=reply),
+                    pytest.raises(RuntimeError, match="failed")
+                    if mode == "error"
+                    else nullcontext(),
+                ):
+                    if asynchronous:
+                        manager = await model.arun(messages, response_format)
+                        async with manager as stream:
+                            if mode == "partial":
+                                await anext(stream)
+                            elif mode == "error":
+                                raise RuntimeError("failed")
+                    else:
+                        manager = model.run(messages, response_format)
+                        with manager as stream:
+                            if mode == "partial":
+                                next(stream)
+                            elif mode == "error":
+                                raise RuntimeError("failed")
+
+                traceroot.flush()
+                (span,) = exporter.get_finished_spans()
+                assert span.parent is None
+                assert span.attributes["traceroot.span.type"] == "llm"
+                # Closing early must not consume the rest of the response.
+                assert span.attributes.get("traceroot.span.output", "") == (
+                    first if mode == "partial" else ""
+                )
+                assert (span.status.status_code == trace.StatusCode.ERROR) == (
+                    mode == "error"
+                )
+                assert not trace.get_current_span().is_recording()
+
+    @contextmanager
+    def native_span(early: bool):
+        # Some native integrations identify LLM spans only when they end.
+        span = trace.get_tracer(__name__).start_span(
+            "native",
+            attributes={"openinference.span.kind": "LLM"} if early else {},
+        )
+        try:
+            yield
+        finally:
+            span.set_attribute("openinference.span.kind", "LLM")
+            span.set_attribute(
+                "session.id", str(context.get_value("session.id"))
+            )
+            span.end()
+
+    chunk = ChatCompletionChunk(
+        id="native",
+        object="chat.completion.chunk",
+        created=1,
+        model="test",
+        choices=[],
+    )
+
+    def chunks(early: bool):
+        with native_span(early):
+            yield chunk
+
+    async def achunks(early: bool):
+        with native_span(early):
+            yield chunk
+
+    for early in (False, True):
+        for asynchronous in (False, True):
+            exporter.clear()
+            model = _model(True)
+            with traceroot.using_attributes(session_id="direct"):
+                if asynchronous:
+                    with patch.object(
+                        model, "_arun", return_value=achunks(early)
+                    ):
+                        result = await model.arun([])
+                else:
+                    with patch.object(
+                        model, "_run", return_value=chunks(early)
+                    ):
+                        result = model.run([])
+            with traceroot.using_attributes(session_id="unrelated"):
+                if asynchronous:
+                    await anext(result)
+                    await result.aclose()
+                else:
+                    next(result)
+                    result.close()
+            traceroot.flush()
+            (span,) = exporter.get_finished_spans()
+            assert span.name == "native"
+            assert span.attributes["session.id"] == "direct"
+
+
+async def _check_trace_contexts(exporter: "InMemorySpanExporter") -> None:
+    import traceroot  # type: ignore[import]
+    from opentelemetry import trace  # type: ignore[import]
+
+    traceroot.initialize()
+    for asynchronous in (False, True):
+        transport = (
+            "httpx.AsyncHTTPTransport.handle_async_request"
+            if asynchronous
+            else "httpx.HTTPTransport.handle_request"
+        )
+        for stream in (False, True):
+            exporter.clear()
+            agent = _agent(stream, stream_accumulate=True)
+            reply = _completion("Done")
+            with patch(
+                transport,
+                return_value=_stream_response(reply) if stream else reply,
+            ):
+                with traceroot.using_attributes(
+                    session_id="caller-session",
+                    user_id="caller-user",
+                    metadata={"feature": "agent"},
+                    tags=["caller-tag"],
+                ):
+                    response = (
+                        await agent.astep("Answer")
+                        if asynchronous
+                        else agent.step("Answer")
+                    )
+                if stream:
+                    with (
+                        traceroot.using_attributes(session_id="unrelated"),
+                        trace.get_tracer(__name__).start_as_current_span(
+                            "unrelated"
+                        ),
+                    ):
+                        response = (
+                            await response
+                            if asynchronous
+                            else list(response)[-1]
+                        )
+                assert response.msg.content == "Done"
+
+            traceroot.flush()
+            model, root = [
+                span
+                for span in exporter.get_finished_spans()
+                if span.name != "unrelated"
+            ]
+            assert root.parent is None
+            assert (
+                model.parent and model.parent.span_id == root.context.span_id
+            )
+            assert (
+                root.attributes["traceroot.trace.session_id"]
+                == "caller-session"
+            )
+            agent_metadata = json.loads(
+                str(root.attributes["traceroot.span.metadata"])
+            )
+            assert agent_metadata["metadata"] == {"feature": "agent"}
+            assert agent_metadata["tag.tags"] == ["caller-tag"]
+            for span in (root, model):
+                assert span.attributes["session.id"] == "caller-session"
+                assert span.attributes["user.id"] == "caller-user"
+                assert json.loads(str(span.attributes["metadata"])) == {
+                    "feature": "agent"
+                }
+                assert span.attributes["tag.tags"] == ("caller-tag",)
 
 
 async def _check_fallback_usage(exporter: "InMemorySpanExporter") -> None:

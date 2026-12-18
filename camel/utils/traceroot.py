@@ -21,12 +21,24 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 from time import time_ns
-from typing import Any, Callable, Iterator, Optional
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Union
+
+from openai.lib.streaming.chat import (
+    AsyncChatCompletionStream,
+    AsyncChatCompletionStreamManager,
+    ChatCompletionStream,
+    ChatCompletionStreamManager,
+)
+from pydantic import BaseModel
 
 from camel.logger import get_logger
 from camel.types import ChatCompletionChunk
 from camel.utils import observe as noop_observe
 from camel.utils.commons import safe_model_dump
+
+if TYPE_CHECKING:
+    from opentelemetry.context import Context  # type: ignore[import]
 
 logger = get_logger(__name__)
 
@@ -84,6 +96,38 @@ def use_session(session: str) -> Iterator[None]:
         _inherited_session.reset(token)
 
 
+def capture_context() -> Context:
+    """Capture the caller before a lazy response is consumed."""
+    from opentelemetry import context  # type: ignore[import]
+
+    return context.get_current()
+
+
+@contextmanager
+def use_context(caller_context: Context) -> Iterator[None]:
+    """Restore the caller's OpenTelemetry context for one operation."""
+    from opentelemetry import context  # type: ignore[import]
+
+    token = context.attach(caller_context)
+    try:
+        yield
+    finally:
+        context.detach(token)
+
+
+def context_attributes() -> dict[str, Any]:
+    """Copy the same caller attributes as the SDK's observe decorator."""
+    try:
+        from openinference.instrumentation import (  # type: ignore[import]
+            get_attributes_from_context,
+        )
+
+        return dict(get_attributes_from_context())
+    except Exception:
+        logger.debug("Unable to read traceroot context", exc_info=True)
+        return {}
+
+
 _active: ContextVar[Optional[ModelTrace]] = ContextVar(
     "camel_model_trace", default=None
 )
@@ -130,6 +174,8 @@ class ModelTrace:
         self.model = model
         self.messages = messages
         self.start = time_ns()
+        self._context = capture_context()
+        self._attributes = context_attributes()
         self.captured = False
         self._tool_calls: dict[tuple[int, int], list[dict[str, Any]]] = {}
 
@@ -163,16 +209,44 @@ class ModelTrace:
     @contextmanager
     def activate(self) -> Iterator[None]:
         # Lazy backends can make their request on the first stream chunk.
-        token = _active.set(self)
-        try:
-            yield
-        except (StopIteration, StopAsyncIteration):
-            raise
-        except BaseException:
-            self.finish(error=True)
-            raise
-        finally:
-            _active.reset(token)
+        with use_context(self._context):
+            token = _active.set(self)
+            try:
+                yield
+            except (StopIteration, StopAsyncIteration):
+                raise
+            except BaseException:
+                self.finish(error=True)
+                raise
+            finally:
+                _active.reset(token)
+
+    def finish_structured(
+        self,
+        stream: Optional[
+            Union[
+                ChatCompletionStream[BaseModel],
+                AsyncChatCompletionStream[BaseModel],
+            ]
+        ],
+        *,
+        error: bool = False,
+    ) -> None:
+        """Record the consumed response without advancing a closed stream."""
+        if self.captured:
+            return
+        result = None
+        if stream is not None:
+            try:
+                result = stream.current_completion_snapshot
+            except AssertionError:
+                # The stream can be closed before receiving its first chunk.
+                pass
+            except Exception:
+                logger.debug(
+                    "Unable to read structured model output", exc_info=True
+                )
+        self.finish(result, error=error)
 
     def finish(
         self,
@@ -224,8 +298,9 @@ class ModelTrace:
 
             with trace.get_tracer(__name__).start_as_current_span(
                 self.model,
+                context=self._context,
                 start_time=self.start,
-                attributes={"traceroot.span.type": "llm"},
+                attributes={**self._attributes, "traceroot.span.type": "llm"},
             ) as span:
                 if error:
                     span.set_status(
@@ -243,13 +318,84 @@ class ModelTrace:
             logger.warning("Failed to trace model request", exc_info=True)
 
 
+class TracedChatCompletionStreamManager(
+    ChatCompletionStreamManager[BaseModel]
+):
+    """Trace a structured request at the SDK context manager boundary."""
+
+    def __init__(
+        self,
+        manager: ChatCompletionStreamManager[BaseModel],
+        request: ModelTrace,
+    ) -> None:
+        self._manager = manager
+        self._request = request
+        self._stream: Optional[ChatCompletionStream[BaseModel]] = None
+
+    def __enter__(self) -> ChatCompletionStream[BaseModel]:
+        self._request.start = time_ns()
+        with self._request.activate():
+            self._stream = self._manager.__enter__()
+        return self._stream
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        try:
+            with self._request.activate():
+                return self._manager.__exit__(exc_type, exc, exc_tb)
+        finally:
+            self._request.finish_structured(
+                self._stream, error=exc_type not in (None, GeneratorExit)
+            )
+
+
+class TracedAsyncChatCompletionStreamManager(
+    AsyncChatCompletionStreamManager[BaseModel]
+):
+    """Trace an async structured request at context manager entry and exit."""
+
+    def __init__(
+        self,
+        manager: AsyncChatCompletionStreamManager[BaseModel],
+        request: ModelTrace,
+    ) -> None:
+        self._manager = manager
+        self._request = request
+        self._stream: Optional[AsyncChatCompletionStream[BaseModel]] = None
+
+    async def __aenter__(self) -> AsyncChatCompletionStream[BaseModel]:
+        self._request.start = time_ns()
+        with self._request.activate():
+            self._stream = await self._manager.__aenter__()
+        return self._stream
+
+    async def __aexit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        try:
+            with self._request.activate():
+                return await self._manager.__aexit__(exc_type, exc, exc_tb)
+        finally:
+            self._request.finish_structured(
+                self._stream, error=exc_type not in (None, GeneratorExit)
+            )
+
+
 def model_trace(model: Any, messages: Any) -> Optional[ModelTrace]:
     if update_span is None:
         return None
     try:
         from opentelemetry import trace  # type: ignore[import]
 
-        if not trace.get_current_span().is_recording():
+        client = sdk.get_client()
+        if client is None or not client.enabled:
             return None
         _observe_provider(trace.get_tracer_provider())
         return ModelTrace(str(model), messages)

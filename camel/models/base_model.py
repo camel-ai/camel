@@ -52,7 +52,12 @@ from camel.utils import (
 )
 from camel.utils.commons import safe_model_dump
 from camel.utils.stream_utils import close_async_stream
-from camel.utils.traceroot import ModelTrace, model_trace
+from camel.utils.traceroot import (
+    ModelTrace,
+    TracedAsyncChatCompletionStreamManager,
+    TracedChatCompletionStreamManager,
+    model_trace,
+)
 
 logger = get_logger('base_model')
 
@@ -73,10 +78,10 @@ class _StreamLogger:
         self._usage: Optional[Dict[str, Any]] = None
         self._logged = False
         self._closed = False
-        self._trace = request if request and not request.captured else None
+        self._trace = request
 
-    def _trace_chunk(self):
-        if self._trace and not self._trace.captured:
+    def _trace_operation(self):
+        if self._trace:
             return self._trace.activate()
         return nullcontext()
 
@@ -151,7 +156,7 @@ class _SyncStreamWrapper(_StreamLogger):
 
     def __next__(self) -> ChatCompletionChunk:
         try:
-            with self._trace_chunk():
+            with self._trace_operation():
                 chunk = next(self._stream)
             self._collect(chunk)
             return chunk
@@ -166,7 +171,8 @@ class _SyncStreamWrapper(_StreamLogger):
         if not self._closed:
             self._closed = True
             try:
-                self._stream.close()
+                with self._trace_operation():
+                    self._stream.close()
             finally:
                 self._finish()
 
@@ -199,7 +205,7 @@ class _AsyncStreamWrapper(_StreamLogger):
 
     async def __anext__(self) -> ChatCompletionChunk:
         try:
-            with self._trace_chunk():
+            with self._trace_operation():
                 chunk = await self._stream.__anext__()
             self._collect(chunk)
             return chunk
@@ -214,7 +220,8 @@ class _AsyncStreamWrapper(_StreamLogger):
         if not self._closed:
             self._closed = True
             try:
-                await close_async_stream(self._stream)
+                with self._trace_operation():
+                    await close_async_stream(self._stream)
             finally:
                 self._finish()
 
@@ -946,6 +953,8 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
             request.finish(result)
         if final_log_path:
             self._log_response(final_log_path, result)
+        if request and isinstance(result, ChatCompletionStreamManager):
+            return TracedChatCompletionStreamManager(result, request)
         return result
 
     async def arun(
@@ -1024,6 +1033,8 @@ class BaseModelBackend(ABC, metaclass=ModelBackendMeta):
             request.finish(result)
         if final_log_path:
             self._log_response(final_log_path, result)
+        if request and isinstance(result, AsyncChatCompletionStreamManager):
+            return TracedAsyncChatCompletionStreamManager(result, request)
         return result
 
     def count_tokens_from_messages(self, messages: List[OpenAIMessage]) -> int:

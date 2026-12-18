@@ -19,16 +19,21 @@ import runpy
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
 from traceroot_test_support import (
     _agent,
+    _check_direct_close,
+    _check_direct_model,
     _check_fallback_stream_tools,
     _check_fallback_usage,
     _check_nested_sessions,
+    _check_trace_contexts,
     _completion,
+    _model,
     _stream_response,
 )
 
@@ -37,6 +42,10 @@ from traceroot_test_support import (
     "case",
     [
         "compat",
+        "model_disabled",
+        "missing_sdk",
+        "langfuse_precedence",
+        "missing_key",
         "stream_preview_sync",
         "stream_preview_async",
         "stream_close_async",
@@ -48,6 +57,10 @@ from traceroot_test_support import (
         "fallback_usage",
         "fallback_stream_tools",
         "fallback_reused_tool_index",
+        "direct_model",
+        "direct_model_native",
+        "direct_model_close",
+        "trace_contexts",
         "nested_sessions",
         "sessions",
         "providers",
@@ -55,8 +68,11 @@ from traceroot_test_support import (
 )
 def test_traceroot(case: str) -> None:
     r"""Isolate import-time flags and OpenTelemetry's global provider."""
-    tracing_disabled = case.startswith("stream_")
-    if case != "compat" and not tracing_disabled:
+    tracing_disabled = case.startswith("stream_") or case == "model_disabled"
+    if (
+        case not in ("compat", "missing_sdk", "langfuse_precedence")
+        and not tracing_disabled
+    ):
         pytest.importorskip("traceroot", minversion="0.5.2")
     if case == "providers":
         for package in ("cohere", "anthropic", "boto3"):
@@ -70,8 +86,10 @@ def test_traceroot(case: str) -> None:
             "PYTHONPATH": str(root),
             "PYTHON_DOTENV_DISABLED": "1",
             "TRACEROOT_ENABLED": "false" if tracing_disabled else "true",
-            "LANGFUSE_ENABLED": "false",
-            "TRACEROOT_API_KEY": "test",
+            "LANGFUSE_ENABLED": "true"
+            if case == "langfuse_precedence"
+            else "false",
+            "TRACEROOT_API_KEY": "" if case == "missing_key" else "test",
             "TRACEROOT_HOST_URL": "https://traceroot.invalid",
             "OPENAI_API_KEY": "test",
             "OPENAI_API_BASE_URL": "https://openai.invalid/v1",
@@ -207,6 +225,7 @@ def _check_compat() -> None:
         spec=[
             "Integration",
             "initialize",
+            "get_client",
             "observe",
             "update_current_span",
             "update_current_trace",
@@ -214,6 +233,7 @@ def _check_compat() -> None:
         ]
     )
     sdk.observe.return_value = lambda func: func
+    sdk.get_client.return_value.enabled = False
     sys.modules["traceroot"] = sdk
 
     _run_example("224102")
@@ -232,6 +252,34 @@ def _check_compat() -> None:
     with pytest.raises(RuntimeError, match="answer"):
         _run_example("999")
     assert sdk.flush.call_count == 2
+
+
+def _check_inactive_model(scenario: str) -> None:
+    r"""Tracing is optional, and enabling Langfuse takes precedence."""
+    if scenario == "missing_sdk":
+        sys.modules["traceroot"] = None  # type: ignore[assignment]
+    elif scenario == "langfuse_precedence":
+        langfuse_observe = Mock(side_effect=lambda **kwargs: lambda func: func)
+        sys.modules["langfuse"] = ModuleType("langfuse")
+        sys.modules["langfuse.decorators"] = Mock(
+            observe=langfuse_observe, langfuse_context=Mock()
+        )
+
+    from camel.utils import traceroot as integration
+
+    with patch(
+        "httpx.HTTPTransport.handle_request", return_value=_completion("Done")
+    ):
+        result = _model(False).run([{"role": "user", "content": "Answer"}])
+    assert result.choices[0].message.content == "Done"
+    if scenario == "missing_key":
+        assert not integration.sdk.get_client().enabled
+        integration.sdk.flush()
+    else:
+        assert integration.update_span is None
+        assert sys.modules.get("traceroot") is None
+    if scenario == "langfuse_precedence":
+        assert langfuse_observe.called
 
 
 def _check_example(exporter: "InMemorySpanExporter") -> None:
@@ -357,10 +405,13 @@ def _check_outcomes(exporter: "InMemorySpanExporter") -> None:
 
     traceroot.initialize()
     limited = ChatAgent(model=StubModel(ModelType.STUB))
-    with patch.object(
-        limited.memory,
-        "get_context",
-        side_effect=RuntimeError("Context size exceeded", 1024),
+    with (
+        traceroot.using_attributes(metadata={"limit": 1024}, tags=["limited"]),
+        patch.object(
+            limited.memory,
+            "get_context",
+            side_effect=RuntimeError("Context size exceeded", 1024),
+        ),
     ):
         assert limited.step("Hello").terminated
 
@@ -394,6 +445,8 @@ def _check_outcomes(exporter: "InMemorySpanExporter") -> None:
     assert "traceroot.span.output" not in exceeded.attributes
     metadata = json.loads(str(exceeded.attributes["traceroot.span.metadata"]))
     assert metadata["termination_reasons"] == ["max_tokens_exceeded"]
+    assert metadata["metadata"] == {"limit": 1024}
+    assert metadata["tag.tags"] == ["limited"]
     assert completed.status.status_code != trace.StatusCode.ERROR
     assert json.loads(str(completed.attributes["traceroot.span.output"])) == [
         "First",
@@ -768,6 +821,9 @@ if __name__ == "__main__":
     if scenario == "compat":
         _check_compat()
         sys.exit(0)
+    if scenario in ("model_disabled", "missing_sdk", "langfuse_precedence"):
+        _check_inactive_model(scenario)
+        sys.exit(0)
     if scenario.startswith("stream_"):
         from camel.utils import traceroot as integration
 
@@ -789,7 +845,18 @@ if __name__ == "__main__":
         "traceroot.transport.span_processor.OTLPSpanExporter",
         return_value=sink,
     ):
-        if scenario == "tools":
+        if scenario == "missing_key":
+            _check_inactive_model(scenario)
+            assert not sink.get_finished_spans()
+        elif scenario == "direct_model":
+            asyncio.run(_check_direct_model(sink))
+        elif scenario == "direct_model_native":
+            asyncio.run(_check_direct_model(sink, native=True))
+        elif scenario == "direct_model_close":
+            asyncio.run(_check_direct_close(sink))
+        elif scenario == "trace_contexts":
+            asyncio.run(_check_trace_contexts(sink))
+        elif scenario == "tools":
             _check_tools(sink)
         elif scenario == "paths":
             asyncio.run(_check_paths(sink))
