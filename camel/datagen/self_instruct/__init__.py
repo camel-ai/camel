@@ -24,13 +24,13 @@ from .filter import (
 from .self_instruct import SelfInstructPipeline
 
 __all__ = [
-    'FILTER_REGISTRY',
-    'FilterFunction',
+    'SelfInstructPipeline',
     'InstructionFilter',
-    'KeywordFilter',
-    'LengthFilter',
     'NonEnglishFilter',
     'PunctuationFilter',
     'RougeSimilarityFilter',
-    'SelfInstructPipeline',
+    'FilterFunction',
+    'KeywordFilter',
+    'LengthFilter',
+    'FILTER_REGISTRY',
 ]

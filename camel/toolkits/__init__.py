@@ -70,6 +70,7 @@ from .browser_toolkit import BrowserToolkit
 from .async_browser_toolkit import AsyncBrowserToolkit
 from .file_toolkit import FileToolkit
 from .pptx_toolkit import PPTXToolkit
+from .pptx_node_toolkit import PptxNodeToolkit
 from .terminal_toolkit import TerminalToolkit
 from .pubmed_toolkit import PubMedToolkit
 from .data_commons_toolkit import DataCommonsToolkit
@@ -166,6 +167,7 @@ __all__ = [
     'AsyncBrowserToolkit',
     'FileToolkit',
     'PPTXToolkit',
+    'PptxNodeToolkit',
     'TerminalToolkit',
     'PubMedToolkit',
     'DataCommonsToolkit',

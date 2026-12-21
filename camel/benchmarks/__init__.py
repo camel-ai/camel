@@ -21,12 +21,12 @@ from .nexus import NexusBenchmark
 from .ragbench import RAGBenchBenchmark
 
 __all__ = [
-    "APIBankBenchmark",
-    "APIBenchBenchmark",
     "BaseBenchmark",
     "BrowseCompBenchmark",
-    "DefaultGAIARetriever",
     "GAIABenchmark",
+    "DefaultGAIARetriever",
     "NexusBenchmark",
+    "APIBenchBenchmark",
+    "APIBankBenchmark",
     "RAGBenchBenchmark",
 ]

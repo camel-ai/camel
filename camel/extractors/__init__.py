@@ -24,8 +24,8 @@ __all__ = [
     "BaseExtractor",
     "BaseExtractorStrategy",
     "BoxedStrategy",
-    "PythonDictStrategy",
     "PythonListStrategy",
+    "PythonDictStrategy",
     "PythonSetStrategy",
     "PythonTupleStrategy",
 ]

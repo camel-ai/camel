@@ -12,19 +12,13 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
-import os
-
-import cv2
-import ffmpeg
-import pytesseract
-import streamlit as st
-import whisper
-from dotenv import load_dotenv
-from PIL import Image
-
+import ffmpeg, cv2, whisper, pytesseract, streamlit as st
+from camel.toolkits.video_download_toolkit import VideoDownloaderToolkit
 from camel.agents import ChatAgent
 from camel.messages import BaseMessage
-from camel.toolkits.video_download_toolkit import VideoDownloaderToolkit
+from PIL import Image
+from dotenv import load_dotenv
+import os
 
 load_dotenv()
 pytesseract.pytesseract.tesseract_cmd = os.getenv("TESSERACT_CMD", "tesseract")
