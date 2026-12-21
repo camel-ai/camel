@@ -24,7 +24,8 @@ from unittest.mock import Mock, patch
 
 import httpx
 import pytest
-from traceroot_test_support import (
+
+from .traceroot_test_support import (
     _agent,
     _check_direct_close,
     _check_direct_model,
@@ -79,11 +80,11 @@ def test_traceroot(case: str) -> None:
             pytest.importorskip(package)
     root = Path(__file__).resolve().parents[2]
     subprocess.run(
-        [sys.executable, __file__, case],
+        [sys.executable, "-m", "integration_test.test_traceroot", case],
         cwd=root,
         env={
             **os.environ,
-            "PYTHONPATH": str(root),
+            "PYTHONPATH": str(root / "test"),
             "PYTHON_DOTENV_DISABLED": "1",
             "TRACEROOT_ENABLED": "false" if tracing_disabled else "true",
             "LANGFUSE_ENABLED": "true"
@@ -293,16 +294,20 @@ def _check_example(exporter: "InMemorySpanExporter") -> None:
         assert span.parent and span.parent.span_id == root.context.span_id
 
     assert root.name == "ChatAgent.step"
+    assert root.attributes is not None
     assert root.attributes["traceroot.span.type"] == "agent"
     assert "222991" in str(root.attributes["traceroot.span.input"])
     assert root.attributes["traceroot.span.output"] == "224102"
     assert tool.name == "math_add"
+    assert tool.attributes is not None
     assert tool.attributes["traceroot.span.type"] == "tool"
     assert json.loads(str(tool.attributes["traceroot.span.input"])) == {
         "a": 222991,
         "b": 1111,
     }
     assert tool.attributes["traceroot.span.output"] == 224102
+    assert first.attributes is not None
+    assert last.attributes is not None
     assert "math_add" in str(first.attributes["input.value"])
     messages = json.loads(str(last.attributes["input.value"]))["messages"]
     assert messages[-1]["role"] == "tool"
@@ -310,6 +315,7 @@ def _check_example(exporter: "InMemorySpanExporter") -> None:
 
     for model in (first, last):
         assert model.name == "ChatCompletion"
+        assert model.attributes is not None
         assert model.attributes["openinference.span.kind"] == "LLM"
         assert model.attributes["input.value"]
         assert model.attributes["output.value"]
@@ -377,6 +383,7 @@ def _check_tools(exporter: "InMemorySpanExporter") -> None:
         assert child.parent and child.parent.span_id == parent.context.span_id
         assert tool.parent and tool.parent.span_id == child.context.span_id
         assert child.status.status_code != trace.StatusCode.ERROR
+        assert tool.attributes is not None
         assert output in str(tool.attributes["traceroot.span.output"])
         assert all("private-key" not in str(s.attributes) for s in spans)
         assert (tool.status.status_code == trace.StatusCode.ERROR) == (
@@ -442,17 +449,20 @@ def _check_outcomes(exporter: "InMemorySpanExporter") -> None:
         s for s in exporter.get_finished_spans() if s.name == "ChatAgent.step"
     )
     assert exceeded.status.status_code == trace.StatusCode.ERROR
+    assert exceeded.attributes is not None
     assert "traceroot.span.output" not in exceeded.attributes
     metadata = json.loads(str(exceeded.attributes["traceroot.span.metadata"]))
     assert metadata["termination_reasons"] == ["max_tokens_exceeded"]
     assert metadata["metadata"] == {"limit": 1024}
     assert metadata["tag.tags"] == ["limited"]
     assert completed.status.status_code != trace.StatusCode.ERROR
+    assert completed.attributes is not None
     assert json.loads(str(completed.attributes["traceroot.span.output"])) == [
         "First",
         "Second",
     ]
     assert timed_out.status.status_code == trace.StatusCode.ERROR
+    assert timed_out.attributes is not None
     assert "traceroot.span.output" not in timed_out.attributes
 
 
@@ -508,6 +518,7 @@ async def _check_paths(exporter: "InMemorySpanExporter") -> None:
             root, first, tool, last = sorted(
                 spans, key=lambda s: s.start_time or 0
             )
+            assert root.attributes is not None
             assert root.attributes["traceroot.span.type"] == "agent"
             assert root.attributes["traceroot.span.output"] == "Done"
             assert root.status.status_code != trace.StatusCode.ERROR
@@ -519,10 +530,12 @@ async def _check_paths(exporter: "InMemorySpanExporter") -> None:
                 assert child.context.trace_id == root.context.trace_id
             assert tool.name == "fail_receipt"
             assert tool.status.status_code == trace.StatusCode.ERROR
+            assert tool.attributes is not None
             assert "Tool execution failed" in str(
                 tool.attributes["traceroot.span.output"]
             )
             for model in (first, last):
+                assert model.attributes is not None
                 assert model.attributes["openinference.span.kind"] == "LLM"
                 assert model.attributes["output.value"]
 
@@ -539,6 +552,7 @@ async def _check_close(exporter: "InMemorySpanExporter") -> None:
         # Complete both the still-open model and its agent on first flush.
         assert len(spans) == (3 if tool else 2)
         (root,) = [s for s in spans if s.parent is None]
+        assert root.attributes is not None
         assert root.attributes["traceroot.span.type"] == "agent"
         assert any(s.name == "ChatCompletion" for s in spans)
         if tool:
@@ -619,6 +633,7 @@ async def _check_structured(exporter: "InMemorySpanExporter") -> None:
     assert len(spans) == 4
     for model, agent in (spans[:2], spans[2:]):
         assert model.parent and model.parent.span_id == agent.context.span_id
+        assert agent.attributes is not None
         assert agent.attributes["traceroot.span.output"] == answer
     exporter.clear()
 
@@ -646,14 +661,20 @@ async def _check_sessions(exporter: "InMemorySpanExporter") -> None:
     traceroot.flush()
     spans = exporter.get_finished_spans()
     agents = [
-        s for s in spans if s.attributes.get("traceroot.span.type") == "agent"
+        s
+        for s in spans
+        if (s.attributes or {}).get("traceroot.span.type") == "agent"
     ]
-    assert [s.attributes["traceroot.trace.session_id"] for s in agents] == [
+    session_ids = [
+        (s.attributes or {})["traceroot.trace.session_id"] for s in agents
+    ]
+    assert session_ids == [
         agent.agent_id,
         agent.agent_id,
         "caller",
     ]
     for root in agents:
+        assert root.attributes is not None
         meta = json.loads(str(root.attributes["traceroot.span.metadata"]))
         assert meta["agent_id"] == agent.agent_id
         assert meta["source"] == "camel"
@@ -662,6 +683,7 @@ async def _check_sessions(exporter: "InMemorySpanExporter") -> None:
             for s in spans
             if s.parent and s.parent.span_id == root.context.span_id
         ]
+        assert model.attributes is not None
         assert model.attributes["traceroot.span.type"] == "llm"
         assert (
             model.attributes["traceroot.span.output"]
@@ -689,10 +711,14 @@ async def _check_sessions(exporter: "InMemorySpanExporter") -> None:
     for model, root in ((right_model, right_agent), (left_model, left_agent)):
         assert root.parent is None
         assert model.parent and model.parent.span_id == root.context.span_id
+        assert model.attributes is not None
+        assert root.attributes is not None
         assert (
             model.attributes["traceroot.span.output"]
             == root.attributes["traceroot.span.output"]
         )
+    assert right_agent.attributes is not None
+    assert left_agent.attributes is not None
     assert right_agent.attributes["traceroot.span.output"] == "B"
     assert left_agent.attributes["traceroot.span.output"] == "A"
     assert left_agent.attributes["traceroot.trace.session_id"] == "first"
@@ -725,6 +751,7 @@ async def _check_providers(exporter: "InMemorySpanExporter") -> None:
         assert len(spans) == 4, [s.name for s in spans]
         for llm, root in (spans[:2], spans[2:]):
             assert llm.parent and llm.parent.span_id == root.context.span_id
+            assert llm.attributes is not None
             if native:
                 assert llm.attributes["openinference.span.kind"] == "LLM"
             else:
