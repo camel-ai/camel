@@ -11,7 +11,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
-"""Optional traceroot integration for CAMEL agents and model requests."""
+"""Trace CAMEL agent steps, LLM calls, and tool calls with traceroot.
+
+## Quick start
+
+Use Python 3.11 or later. From the CAMEL repository root, install CAMEL
+and the [traceroot Python SDK](https://traceroot.ai/docs/tracing/python-sdk).
+Set the variables before importing CAMEL. Langfuse takes precedence if
+both integrations are enabled.
+
+```bash
+pip install -e . 'traceroot==0.5.2'
+export TRACEROOT_ENABLED=true
+export LANGFUSE_ENABLED=false
+export TRACEROOT_API_KEY="your-project-api-key"
+export OPENAI_API_KEY="your-openai-api-key"
+```
+
+Use a project API key from [traceroot Cloud](https://app.traceroot.ai)
+and an OpenAI API key with access to GPT-5.4 mini.
+
+For [self-hosting](https://traceroot.ai/docs/developer/self-hosting),
+use a key from your instance and set `TRACEROOT_HOST_URL` to its API
+origin, such as `http://localhost:8000`, without `/api/v1`.
+
+With tracing enabled, `ModelFactory.create()` initializes traceroot from
+the environment. To instrument the OpenAI client, call
+`configure_traceroot` before creating the first model or agent.
+
+```python
+import traceroot
+
+from camel.agents import ChatAgent
+from camel.types import ModelPlatformType, ModelType
+from camel.utils import configure_traceroot, get_traceroot_status
+
+if __name__ == "__main__":
+    configure_traceroot(integrations=["openai"])
+    print(get_traceroot_status()["reason"])
+    try:
+        agent = ChatAgent(
+            model=(ModelPlatformType.OPENAI, ModelType.GPT_5_4_MINI)
+        )
+        print(agent.step("What is 2 + 3?").msg.content)
+    finally:
+        traceroot.flush()
+```
+
+The script prints `ready` when the client is configured, then prints the
+model response. To verify the trace, open **Tracing → Traces** in your
+project and expand `ChatAgent.step` to inspect the LLM span.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +70,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from importlib.metadata import PackageNotFoundError, version
 from inspect import iscoroutinefunction
 from threading import Lock
 from time import time_ns
@@ -36,8 +87,8 @@ from pydantic import BaseModel
 
 from camel.logger import get_logger
 from camel.types import ChatCompletionChunk
-from camel.utils import observe as noop_observe
 from camel.utils.commons import safe_model_dump
+from camel.utils.langfuse import observe as noop_observe
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context  # type: ignore[import]
@@ -47,10 +98,11 @@ logger = get_logger(__name__)
 _observe = noop_observe
 update_span: Optional[Callable[..., None]] = None
 sdk: Any = None
-if (
-    os.getenv("TRACEROOT_ENABLED", "").lower() == "true"
-    and os.getenv("LANGFUSE_ENABLED", "").lower() != "true"
-):
+_client: Any = None
+_client_lock = Lock()
+_traceroot_enabled = os.getenv("TRACEROOT_ENABLED", "").lower() == "true"
+_langfuse_enabled = os.getenv("LANGFUSE_ENABLED", "").lower() == "true"
+if _traceroot_enabled and not _langfuse_enabled:
     try:
         import traceroot as sdk  # type: ignore[import,no-redef]
 
@@ -59,12 +111,136 @@ if (
         logger.warning("traceroot requires a compatible traceroot SDK.")
 
 
+def get_client() -> Any:
+    """Get the SDK client for tracing and retain it for status queries."""
+    global _client
+    if update_span is not None and _client is None:
+        # Serialize the SDK's lazy initialization across CAMEL model creation.
+        with _client_lock:
+            if _client is None:
+                _client = sdk.get_client()
+    return _client
+
+
+def configure_traceroot(
+    api_key: Optional[str] = None,
+    host_url: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    integrations: Optional[list[str]] = None,
+) -> None:
+    r"""Configure traceroot for CAMEL models at application startup.
+
+    Set `TRACEROOT_ENABLED=true` before importing CAMEL. On the first
+    initialization, arguments override the corresponding environment
+    variables. Later calls reuse the existing SDK client.
+
+    Args:
+        api_key (Optional[str]): Project API key. If omitted, the SDK
+            reads `TRACEROOT_API_KEY`.
+        host_url (Optional[str]): API origin. If omitted, the SDK uses
+            `TRACEROOT_HOST_URL` or `https://app.traceroot.ai`.
+        enabled (Optional[bool]): Enable span export. If omitted, CAMEL
+            uses the value of `TRACEROOT_ENABLED` at import time.
+        integrations (Optional[list[str]]): SDK integrations to enable,
+            such as `["openai"]` or `["bedrock"]`.
+    """
+    global _client
+    if _langfuse_enabled:
+        return
+    requested = _traceroot_enabled if enabled is None else enabled
+    if update_span is None:
+        if requested:
+            if not _traceroot_enabled:
+                raise RuntimeError(
+                    "Set TRACEROOT_ENABLED=true before importing CAMEL."
+                )
+            raise ImportError("Install a compatible traceroot SDK.")
+        return
+
+    if all(
+        value is None for value in (api_key, host_url, enabled, integrations)
+    ):
+        # Reuse an existing SDK client or initialize from the environment.
+        try:
+            get_client()
+        except Exception:
+            logger.warning("Failed to initialize traceroot from environment.")
+        return
+
+    with _client_lock:
+        _client = sdk.initialize(
+            api_key=api_key,
+            host_url=host_url,
+            enabled=requested,
+            integrations=[sdk.Integration(item) for item in integrations]
+            if integrations is not None
+            else None,
+        )
+
+
+def is_traceroot_available() -> bool:
+    """Check whether CAMEL has an enabled traceroot client."""
+    return bool(
+        _client is not None
+        and _client.enabled
+        and _client.span_processor is not None
+    )
+
+
+def get_traceroot_status() -> dict[str, Any]:
+    r"""Report CAMEL's traceroot configuration without initializing the SDK.
+
+    The configured state reflects a client initialized or used by CAMEL.
+    Credentials are represented by their presence only.
+    """
+    try:
+        sdk_version: Optional[str] = version("traceroot")
+    except PackageNotFoundError:
+        sdk_version = None
+
+    env_flag = os.getenv("TRACEROOT_ENABLED")
+    client = _client
+    configured = client is not None and is_traceroot_available()
+    enabled = update_span is not None and (client is None or client.enabled)
+    has_api_key = bool(
+        client.api_key
+        if client is not None
+        else os.getenv("TRACEROOT_API_KEY")
+    )
+    if _langfuse_enabled:
+        reason = "langfuse_enabled"
+    elif not _traceroot_enabled:
+        reason = "disabled"
+    elif update_span is None:
+        reason = "sdk_unavailable"
+    elif not has_api_key:
+        reason = "missing_api_key"
+    elif not enabled:
+        reason = "disabled"
+    else:
+        reason = "ready" if configured else "not_initialized"
+
+    return {
+        "sdk_installed": sdk_version is not None,
+        "sdk_version": sdk_version,
+        "configured": configured,
+        "enabled": enabled,
+        "env_enabled": env_flag.lower() == "true" if env_flag else None,
+        "has_api_key": has_api_key,
+        "host_url": client.host_url
+        if client is not None
+        else os.getenv("TRACEROOT_HOST_URL", "https://app.traceroot.ai"),
+        "current_session_id": session_id("") or None,
+        "reason": reason,
+    }
+
+
 def tracing_enabled() -> bool:
     """Check the client at call time, after any startup configuration."""
     if update_span is None:
         return False
     try:
-        client = sdk.get_client()
+        client = get_client()
         return bool(client and client.enabled)
     except Exception:
         logger.warning("Failed to initialize traceroot.")

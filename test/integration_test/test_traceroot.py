@@ -47,6 +47,9 @@ from .traceroot_test_support import (
         "missing_sdk",
         "langfuse_precedence",
         "missing_key",
+        "configuration",
+        "configuration_factory",
+        "configuration_disabled",
         "stream_preview_sync",
         "stream_preview_async",
         "stream_close_async",
@@ -266,7 +269,34 @@ def _check_inactive_model(scenario: str) -> None:
             observe=langfuse_observe, langfuse_context=Mock()
         )
 
-    from camel.utils import traceroot as integration
+    from camel.utils import (
+        configure_traceroot,
+        get_traceroot_status,
+        is_traceroot_available,
+    )
+    from camel.utils import (
+        traceroot as integration,
+    )
+
+    assert not is_traceroot_available()
+    if scenario == "missing_sdk":
+        assert get_traceroot_status()["reason"] == "sdk_unavailable"
+        with pytest.raises(ImportError, match="traceroot"):
+            configure_traceroot(enabled=True)
+    elif scenario == "langfuse_precedence":
+        configure_traceroot(enabled=True)
+        assert get_traceroot_status()["reason"] == "langfuse_enabled"
+    elif scenario == "model_disabled":
+        configure_traceroot()
+        configure_traceroot(enabled=False)
+        assert get_traceroot_status()["reason"] == "disabled"
+        with pytest.raises(RuntimeError, match="before importing CAMEL"):
+            configure_traceroot(enabled=True)
+
+    from camel.models import ModelFactory
+    from camel.types import ModelPlatformType, ModelType
+
+    ModelFactory.create(ModelPlatformType.DEFAULT, ModelType.STUB)
 
     with patch(
         "httpx.HTTPTransport.handle_request", return_value=_completion("Done")
@@ -275,12 +305,133 @@ def _check_inactive_model(scenario: str) -> None:
     assert result.choices[0].message.content == "Done"
     if scenario == "missing_key":
         assert not integration.sdk.get_client().enabled
+        assert not is_traceroot_available()
+        assert get_traceroot_status()["reason"] == "missing_api_key"
         integration.sdk.flush()
     else:
         assert integration.update_span is None
         assert sys.modules.get("traceroot") is None
     if scenario == "langfuse_precedence":
         assert langfuse_observe.called
+
+
+def _check_configuration(
+    exporter: "InMemorySpanExporter", scenario: str
+) -> None:
+    import traceroot  # type: ignore[import]
+
+    from camel.agents import ChatAgent
+    from camel.models import ModelFactory
+    from camel.models.stub_model import StubTokenCounter
+    from camel.types import ModelPlatformType, ModelType
+    from camel.utils import (
+        configure_traceroot,
+        get_traceroot_status,
+        is_traceroot_available,
+    )
+
+    with patch.object(
+        traceroot, "get_client", wraps=traceroot.get_client
+    ) as get_client:
+        status = get_traceroot_status()
+        assert status["sdk_installed"]
+        assert status["env_enabled"] is True
+        assert status["has_api_key"]
+        assert status["reason"] == "not_initialized"
+        assert not is_traceroot_available()
+        get_client.assert_not_called()
+
+    if scenario == "configuration":
+        configure_traceroot(
+            api_key="configured-key",
+            host_url="https://configured.invalid",
+            enabled=True,
+            integrations=["openai"],
+        )
+        assert is_traceroot_available()
+        assert get_traceroot_status()["host_url"] == (
+            "https://configured.invalid"
+        )
+        assert traceroot.get_client().api_key == "configured-key"
+    elif scenario == "configuration_disabled":
+        configure_traceroot(enabled=False)
+    else:
+        # An optional tracing failure must not prevent creating a model.
+        with patch.object(
+            traceroot, "get_client", side_effect=RuntimeError("unavailable")
+        ):
+            ModelFactory.create(ModelPlatformType.DEFAULT, ModelType.STUB)
+        assert not is_traceroot_available()
+
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(2)
+
+        def create_stub():
+            start.wait(timeout=5)
+            return ModelFactory.create(
+                ModelPlatformType.DEFAULT, ModelType.STUB
+            )
+
+        with (
+            patch.object(
+                traceroot, "TracerootClient", wraps=traceroot.TracerootClient
+            ) as constructor,
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            futures = [executor.submit(create_stub) for _ in range(2)]
+            for future in futures:
+                future.result(timeout=10)
+        constructor.assert_called_once()
+
+    model = ModelFactory.create(
+        ModelPlatformType.OPENAI,
+        ModelType.GPT_5_4_MINI,
+        token_counter=StubTokenCounter(),
+    )
+    status = get_traceroot_status()
+    enabled = scenario != "configuration_disabled"
+    assert status["configured"] is enabled
+    assert status["enabled"] is enabled
+    assert is_traceroot_available() is enabled
+    assert status["reason"] == ("ready" if enabled else "disabled")
+    assert "configured-key" not in str(status)
+    assert status["has_api_key"]
+    if scenario == "configuration":
+        assert status["host_url"] == "https://configured.invalid"
+    else:
+        assert status["host_url"] == "https://traceroot.invalid"
+
+    with (
+        patch(
+            "httpx.HTTPTransport.handle_request",
+            return_value=_completion("Done"),
+        ),
+        traceroot.using_attributes(session_id="configured-session"),
+    ):
+        if enabled:
+            assert get_traceroot_status()["current_session_id"] == (
+                "configured-session"
+            )
+        assert ChatAgent(model=model).step("Answer").msg.content == "Done"
+
+    traceroot.flush()
+    spans = exporter.get_finished_spans()
+    if enabled:
+        assert len(spans) == 2
+        (root,) = [span for span in spans if span.parent is None]
+        assert root.attributes is not None
+        assert root.attributes["traceroot.span.type"] == "agent"
+        (llm,) = [span for span in spans if span.parent is not None]
+        assert llm.parent and llm.parent.span_id == root.context.span_id
+        assert llm.attributes is not None
+        if scenario == "configuration":
+            assert llm.attributes["openinference.span.kind"] == "LLM"
+        else:
+            assert llm.attributes["traceroot.span.type"] == "llm"
+    else:
+        assert not spans
 
 
 def _check_example(exporter: "InMemorySpanExporter") -> None:
@@ -868,7 +1019,7 @@ if __name__ == "__main__":
     )
 
     sink = InMemorySpanExporter()
-    if scenario == "missing_key":
+    if scenario in ("missing_key", "configuration_disabled"):
         # A host application can export spans even when traceroot is off.
         from opentelemetry import trace
         from opentelemetry.sdk.trace import TracerProvider
@@ -894,6 +1045,8 @@ if __name__ == "__main__":
                     assert _agent(False).step("Answer").msg.content == "Done"
             (parent,) = sink.get_finished_spans()
             assert parent.name == "host" and not parent.attributes
+        elif scenario.startswith("configuration"):
+            _check_configuration(sink, scenario)
         elif scenario == "direct_model":
             asyncio.run(_check_direct_model(sink))
         elif scenario == "direct_model_native":
