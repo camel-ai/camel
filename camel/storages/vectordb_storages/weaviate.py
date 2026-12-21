@@ -452,12 +452,7 @@ class WeaviateStorage(BaseVectorStorage):
         Returns:
             bool: True if collection exists, False otherwise.
         """
-        try:
-            collection = self._client.collections.get(collection_name)
-            collection.config.get()
-            return True
-        except Exception:
-            return False
+        return bool(self._client.collections.exists(collection_name))
 
     def _get_vector_index_config(self, **kwargs: Any) -> Any:
         r"""Get vector index configuration based on user settings.
