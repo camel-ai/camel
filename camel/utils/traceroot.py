@@ -69,7 +69,9 @@ import json
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
+from inspect import iscoroutinefunction
 from threading import Lock
 from time import time_ns
 from types import TracebackType
@@ -93,7 +95,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-observe = noop_observe
+_observe = noop_observe
 update_span: Optional[Callable[..., None]] = None
 sdk: Any = None
 _client: Any = None
@@ -104,7 +106,7 @@ if _traceroot_enabled and not _langfuse_enabled:
     try:
         import traceroot as sdk  # type: ignore[import,no-redef]
 
-        observe, update_span = sdk.observe, sdk.update_current_span
+        _observe, update_span = sdk.observe, sdk.update_current_span
     except (ImportError, AttributeError):
         logger.warning("traceroot requires a compatible traceroot SDK.")
 
@@ -231,6 +233,45 @@ def get_traceroot_status() -> dict[str, Any]:
         "current_session_id": session_id("") or None,
         "reason": reason,
     }
+
+
+def tracing_enabled() -> bool:
+    """Check the client at call time, after any startup configuration."""
+    if update_span is None:
+        return False
+    try:
+        client = get_client()
+        return bool(client and client.enabled)
+    except Exception:
+        logger.warning("Failed to initialize traceroot.")
+        return False
+
+
+def observe(**options: Any) -> Callable:
+    """Bypass the SDK decorator when disabled, even with a host tracer."""
+    decorator = _observe(**options)
+    if update_span is None:
+        return decorator
+
+    def decorate(func: Callable) -> Callable:
+        traced = decorator(func)
+        if iscoroutinefunction(func):
+
+            @wraps(func)
+            async def async_wrapper(*args, **kwargs):
+                call = traced if tracing_enabled() else func
+                return await call(*args, **kwargs)
+
+            return async_wrapper
+
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            call = traced if tracing_enabled() else func
+            return call(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
 
 
 _inherited_session: ContextVar[Optional[str]] = ContextVar(
@@ -565,14 +606,11 @@ class TracedAsyncChatCompletionStreamManager(
 
 
 def model_trace(model: Any, messages: Any) -> Optional[ModelTrace]:
-    if update_span is None:
+    if not tracing_enabled():
         return None
     try:
         from opentelemetry import trace  # type: ignore[import]
 
-        client = get_client()
-        if client is None or not client.enabled:
-            return None
         _observe_provider(trace.get_tracer_provider())
         return ModelTrace(str(model), messages)
     except ImportError:

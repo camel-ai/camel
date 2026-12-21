@@ -1274,7 +1274,7 @@ class ChatAgent(BaseAgent):
         self, *, error: Optional[str] = None, **fields: Any
     ) -> None:
         r"""Keep tracing failures from interrupting the agent."""
-        if traceroot.update_span is None:
+        if traceroot.update_span is None or not traceroot.tracing_enabled():
             return
         try:
             if error is not None:
@@ -1298,10 +1298,9 @@ class ChatAgent(BaseAgent):
     def _start_agent_trace(
         self, message: Union[BaseMessage, str], session_id: str
     ) -> None:
-        if traceroot.update_span is None:
+        if not traceroot.tracing_enabled():
             return
         try:
-            traceroot.get_client()
             traceroot.sdk.update_current_trace(session_id=session_id)
         except Exception:
             logger.warning("Failed to update traceroot session", exc_info=True)
@@ -1337,7 +1336,7 @@ class ChatAgent(BaseAgent):
     def _finish_agent_trace(
         self, response: ChatAgentResponse, deltas: Optional[List[str]] = None
     ) -> None:
-        if traceroot.update_span is None:
+        if not traceroot.tracing_enabled():
             return
         if response.terminated:
             reasons = response.info.get("termination_reasons", [])
@@ -1371,7 +1370,6 @@ class ChatAgent(BaseAgent):
     ) -> Any:
         from opentelemetry import trace
 
-        traceroot.get_client()
         # use_span handles exceptions during iteration. A caller closing
         # the generator between chunks is a normal exit.
         span = trace.get_tracer(__name__).start_span(
@@ -3160,7 +3158,7 @@ class ChatAgent(BaseAgent):
         session_id = traceroot.session_id(self.agent_id)
         if stream:
             generator = self._stream(input_message, response_format)
-            if traceroot.update_span is not None:
+            if traceroot.tracing_enabled():
                 generator = self._trace_stream(
                     generator,
                     input_message,
@@ -3504,7 +3502,7 @@ class ChatAgent(BaseAgent):
         session_id = traceroot.session_id(self.agent_id)
         if stream:
             generator = self._astream(input_message, response_format)
-            if traceroot.update_span is not None:
+            if traceroot.tracing_enabled():
                 generator = self._trace_astream(
                     generator,
                     input_message,
