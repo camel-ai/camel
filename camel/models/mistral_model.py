@@ -57,6 +57,16 @@ else:
     from camel.utils import observe
 
 
+# "model_length" is Mistral's own length stop, which OpenAI expresses as
+# "length".
+_FINISH_REASON_MAP = {
+    "stop": "stop",
+    "length": "length",
+    "tool_calls": "tool_calls",
+    "model_length": "length",
+}
+
+
 class MistralModel(BaseModelBackend):
     r"""Mistral API in a unified BaseModelBackend interface.
 
@@ -128,6 +138,21 @@ class MistralModel(BaseModelBackend):
             **kwargs,
         )
 
+    @staticmethod
+    def _map_finish_reason(mistral_reason: str) -> str:
+        r"""Map a Mistral finish reason to its OpenAI equivalent."""
+        if mistral_reason == "error":
+            raise RuntimeError(
+                "Mistral generation failed with finish reason "
+                f"{mistral_reason!r}"
+            )
+        try:
+            return _FINISH_REASON_MAP[mistral_reason]
+        except KeyError as exc:
+            raise ValueError(
+                f"Unknown Mistral finish reason: {mistral_reason!r}"
+            ) from exc
+
     def _to_openai_response(
         self, response: 'ChatCompletionResponse'
     ) -> ChatCompletion:
@@ -159,7 +184,9 @@ class MistralModel(BaseModelBackend):
                         "content": response.choices[0].message.content,  # type: ignore[index,union-attr]
                         "tool_calls": tool_calls,
                     },
-                    finish_reason=response.choices[0].finish_reason  # type: ignore[index]
+                    finish_reason=self._map_finish_reason(
+                        response.choices[0].finish_reason  # type: ignore[index]
+                    )
                     if response.choices[0].finish_reason  # type: ignore[index]
                     else None,
                 )
@@ -176,8 +203,6 @@ class MistralModel(BaseModelBackend):
         self,
         messages: List[OpenAIMessage],
     ) -> List["Messages"]:
-        import uuid
-
         from mistralai.models import (
             AssistantMessage,
             FunctionCall,
@@ -187,16 +212,13 @@ class MistralModel(BaseModelBackend):
             UserMessage,
         )
 
-        new_messages = []
+        new_messages: List["Messages"] = []
         for msg in messages:
-            tool_id = uuid.uuid4().hex[:9]
-            tool_call_id = msg.get("tool_call_id") or uuid.uuid4().hex[:9]
-
             role = msg.get("role")
             tool_calls = msg.get("tool_calls")
             content = msg.get("content")
 
-            mistral_function_call = None
+            mistral_tool_calls = None
             if tool_calls:
                 # Ensure tool_calls is treated as a list
                 tool_calls_list = (
@@ -204,23 +226,29 @@ class MistralModel(BaseModelBackend):
                     if isinstance(tool_calls, list)
                     else [tool_calls]
                 )
+                mistral_tool_calls = []
                 for tool_call in tool_calls_list:
-                    mistral_function_call = FunctionCall(
-                        name=tool_call["function"].get("name"),  # type: ignore[attr-defined]
-                        arguments=tool_call["function"].get("arguments"),  # type: ignore[attr-defined]
+                    function_call = FunctionCall(
+                        name=tool_call["function"].get("name"),  # type: ignore[index]
+                        arguments=tool_call["function"].get("arguments"),  # type: ignore[index]
                     )
-
-            tool_calls = None
-            if mistral_function_call:
-                tool_calls = [
-                    ToolCall(function=mistral_function_call, id=tool_id)
-                ]
+                    # Preserve the original tool call id to keep tool result
+                    # ordering valid across turns.
+                    mistral_tool_calls.append(
+                        ToolCall(
+                            function=function_call,
+                            id=tool_call.get("id"),  # type: ignore[union-attr]
+                        )
+                    )
 
             if role == "user":
                 new_messages.append(UserMessage(content=content))  # type: ignore[arg-type]
             elif role == "assistant":
                 new_messages.append(
-                    AssistantMessage(content=content, tool_calls=tool_calls)  # type: ignore[arg-type]
+                    AssistantMessage(
+                        content=content,  # type: ignore[arg-type]
+                        tool_calls=mistral_tool_calls,
+                    )
                 )
             elif role == "system":
                 new_messages.append(SystemMessage(content=content))  # type: ignore[arg-type]
@@ -228,7 +256,7 @@ class MistralModel(BaseModelBackend):
                 new_messages.append(
                     ToolMessage(
                         content=content,  # type: ignore[arg-type]
-                        tool_call_id=tool_call_id,  # type: ignore[arg-type]
+                        tool_call_id=msg.get("tool_call_id"),  # type: ignore[arg-type]
                         name=msg.get("name"),  # type: ignore[arg-type]
                     )
                 )
@@ -282,7 +310,8 @@ class MistralModel(BaseModelBackend):
         )
         mistral_messages = self._to_mistral_chatmessage(messages)
 
-        response = self._client.chat.complete(
+        response = self._call_client(
+            self._client.chat.complete,
             messages=mistral_messages,
             model=self.model_type,
             **request_config,
@@ -345,7 +374,8 @@ class MistralModel(BaseModelBackend):
         )
         mistral_messages = self._to_mistral_chatmessage(messages)
 
-        response = self._client.chat.complete(
+        response = self._call_client(
+            self._client.chat.complete,
             messages=mistral_messages,
             model=self.model_type,
             **request_config,

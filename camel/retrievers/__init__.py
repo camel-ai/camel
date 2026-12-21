@@ -14,6 +14,7 @@
 # ruff: noqa: I001
 from .auto_retriever import AutoRetriever
 from .base import BaseRetriever
+from .base_rerank import BaseRerankRetriever
 from .bm25_retriever import BM25Retriever
 from .jina_rerank_retriever import JinaRerankRetriever
 from .cohere_rerank_retriever import CohereRerankRetriever
@@ -23,9 +24,10 @@ from .hybrid_retrival import HybridRetriever
 __all__ = [
     'AutoRetriever',
     'BM25Retriever',
+    'BaseRerankRetriever',
     'BaseRetriever',
-    'JinaRerankRetriever',
     'CohereRerankRetriever',
     'HybridRetriever',
+    'JinaRerankRetriever',
     'VectorRetriever',
 ]

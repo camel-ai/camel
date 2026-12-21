@@ -184,7 +184,7 @@ search_bocha_response = SearchToolkit().search_bocha(
     query="阿里巴巴2024年的esg报告",
     freshness="noLimit",
     summary=False,
-    count=10,
+    number_of_result_pages=10,
 )
 print(search_bocha_response)
 
@@ -284,7 +284,7 @@ print(response.msgs[0].content)
 exa_response = SearchToolkit().search_exa(
     query="What is CAMEL-AI?",
     category="github",
-    num_results=1,
+    number_of_result_pages=1,
     text=True,
 )
 
@@ -514,3 +514,94 @@ rising investments linked to fault-tolerant performance and heightened ...',
 images=None)], 'external_tool_call_requests': None}
 ===============================================================================
 """
+
+# Example using Querit search
+querit_response = SearchToolkit().search_querit(
+    query="What is CAMEL-AI?",
+    number_of_result_pages=5,
+)
+print(querit_response)
+"""
+===============================================================================
+{'took': '156ms', 'search_id': 98765, 'results': [
+    {'result_id': 1, 'title': 'CAMEL-AI: First Multi-Agent Framework',
+     'snippet': 'CAMEL-AI is an open-source framework for building
+     multi-agent AI systems...', 'url': 'https://www.camel-ai.org/',
+     'site_name': 'camel-ai.org',
+     'site_icon': 'https://www.camel-ai.org/favicon.ico',
+     'page_age': '2025-01-15T10:30:00Z'},
+    ...
+]}
+===============================================================================
+"""
+
+# Example using Querit search with filters
+querit_filtered_response = SearchToolkit().search_querit(
+    query="multi-agent AI framework",
+    number_of_result_pages=10,
+    site_include=["github.com", "arxiv.org"],
+    time_range="m6",
+    language_include=["english"],
+)
+print(querit_filtered_response)
+
+# Example with ChatAgent using Querit search
+querit_agent = ChatAgent(
+    system_message="""You are a helpful assistant that can use Querit search
+        engine to answer questions.""",
+    tools=[FunctionTool(SearchToolkit().search_querit)],
+)
+
+usr_msg = "What are the latest developments in multi-agent AI systems?"
+response = querit_agent.step(input_message=usr_msg, response_format=None)
+print(response.msgs[0].content)
+
+# Example using Querit content to read the full text behind a URL
+querit_content_response = SearchToolkit().fetch_querit_content(
+    urls=["https://www.camel-ai.org/"],
+    content_format="markdown",
+    extras_meta=True,
+)
+print(querit_content_response)
+"""
+===============================================================================
+{'search_id': 4317875391774580556, 'search_time': 0.217695743, 'results': [
+    {'result_id': 1, 'id': '128b90d9-9bad-497b-8e8b-d75c2e502385',
+     'url': 'https://www.camel-ai.org/',
+     'content': 'HuggingFace-like Community for Multi-agent systems\n\npip
+     install camel-ai...', 'status': 'success',
+     'title': 'Build Multi-Agent System for Task Automation',
+     'publish_time': '2026-07-29 08:06:25', 'site_name': 'CAMEL-AI',
+     'site_icon': 'https://www.camel-ai.org/favicon.ico'},
+], 'statuses': [{'id': '128b90d9-9bad-497b-8e8b-d75c2e502385',
+                 'status': 'success'}]}
+===============================================================================
+"""
+
+# Example with ChatAgent using Querit search plus content
+querit_research_agent = ChatAgent(
+    system_message="""You are a helpful assistant that can use Querit search
+        to find pages and Querit content to read their full text before
+        answering.""",
+    tools=[
+        FunctionTool(SearchToolkit().search_querit),
+        FunctionTool(SearchToolkit().fetch_querit_content),
+    ],
+)
+
+usr_msg = "Summarize what CAMEL-AI is, based on its official website."
+response = querit_research_agent.step(
+    input_message=usr_msg, response_format=None
+)
+print(response.msgs[0].content)
+
+# Example with ChatAgent using Perplexity search
+perplexity_agent = ChatAgent(
+    system_message="""You are a helpful assistant that can use Perplexity
+        search engine to answer questions.""",
+    tools=[FunctionTool(SearchToolkit().search_perplexity)],
+)
+
+usr_msg = "What are the latest developments in multi-agent AI systems?"
+response = perplexity_agent.step(input_message=usr_msg, response_format=None)
+print(response.msgs[0].content)

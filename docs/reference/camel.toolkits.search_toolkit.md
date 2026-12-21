@@ -11,7 +11,8 @@ class SearchToolkit(BaseToolkit):
 A class representing a toolkit for web search.
 
 This class provides methods for searching information on the web using
-search engines like Google, DuckDuckGo, Wikipedia and Wolfram Alpha, Brave.
+search engines like Google, DuckDuckGo, Wikipedia and Wolfram Alpha, Brave,
+Perplexity.
 
 <a id="camel.toolkits.search_toolkit.SearchToolkit.__init__"></a>
 
@@ -548,6 +549,143 @@ including Google, Bing, Yahoo, DuckDuckGo, Baidu, Yandex, and more.
 - 'keywords': Highlighted keywords in the snippet
 - 'source': The source of the result
 - 'error: Error if any
+
+<a id="camel.toolkits.search_toolkit.SearchToolkit.search_querit"></a>
+
+### search_querit
+
+```python
+def search_querit(
+    self,
+    query: str,
+    number_of_result_pages: int = 10,
+    site_include: Optional[List[str]] = None,
+    site_exclude: Optional[List[str]] = None,
+    time_range: Optional[str] = None,
+    country_include: Optional[List[str]] = None,
+    language_include: Optional[List[str]] = None
+):
+```
+
+Use Querit search API to search information for the given query.
+
+Querit (https://www.querit.ai) provides a web search API that returns
+relevant search results including titles, snippets, URLs, and metadata
+such as site names, favicons, and page ages.
+
+**Parameters:**
+
+- **query** (str): The search query string.
+- **number_of_result_pages** (int): The maximum number of search results to return. Adjust this based on your task - use fewer results for focused searches and more for comprehensive searches. (default: :obj:`10`)
+- **site_include** (Optional[List[str]]): List of websites to include, only fetch data from these sites. For example: `__INLINE_CODE_0____INLINE_CODE_1__None`)
+- **site_exclude** (Optional[List[str]]): List of websites to exclude, do not fetch data from these sites. (default: :obj:`None`)
+- **time_range** (Optional[str]): Time range filter for search results. Supported formats: - `__INLINE_CODE_0____INLINE_CODE_1____INLINE_CODE_2____INLINE_CODE_3____INLINE_CODE_4____INLINE_CODE_5____INLINE_CODE_6____INLINE_CODE_7____INLINE_CODE_8____INLINE_CODE_9____INLINE_CODE_10____INLINE_CODE_11____INLINE_CODE_12____INLINE_CODE_13__None`)
+- **country_include** (Optional[List[str]]): List of countries to include in the results. Available options: `__INLINE_CODE_0____INLINE_CODE_1____INLINE_CODE_2____INLINE_CODE_3____INLINE_CODE_4____INLINE_CODE_5____INLINE_CODE_6____INLINE_CODE_7____INLINE_CODE_8____INLINE_CODE_9____INLINE_CODE_10____INLINE_CODE_11____INLINE_CODE_12____INLINE_CODE_13____INLINE_CODE_14____INLINE_CODE_15____INLINE_CODE_16____INLINE_CODE_17____INLINE_CODE_18____INLINE_CODE_19____INLINE_CODE_20____INLINE_CODE_21____INLINE_CODE_22____INLINE_CODE_23____INLINE_CODE_24____INLINE_CODE_25____INLINE_CODE_26____INLINE_CODE_27____INLINE_CODE_28____INLINE_CODE_29____INLINE_CODE_30____INLINE_CODE_31____INLINE_CODE_32____INLINE_CODE_33__None`)
+- **language_include** (Optional[List[str]]): List of languages to include in the results. Available options: `__INLINE_CODE_0____INLINE_CODE_1____INLINE_CODE_2____INLINE_CODE_3____INLINE_CODE_4____INLINE_CODE_5____INLINE_CODE_6____INLINE_CODE_7____INLINE_CODE_8____INLINE_CODE_9____INLINE_CODE_10____INLINE_CODE_11____INLINE_CODE_12____INLINE_CODE_13__None`)
+
+**Returns:**
+
+  Dict[str, Any]: A dictionary containing either:
+
+- 'results': A list of dictionaries, each with:
+
+- 'result_id': The index of the result (starting from 1).
+- 'title': The title of the search result.
+- 'snippet': A brief snippet from the web page.
+- 'url': The URL of the search result.
+- 'site_name': The website name.
+- 'site_icon': The favicon URL of the website.
+- 'page_age': The age of the web page (UTC+0).
+
+- 'search_id': A unique request reference ID.
+- 'took': The server-side response time.
+- or 'error': An error message if something went wrong.
+
+<a id="camel.toolkits.search_toolkit.SearchToolkit.fetch_querit_content"></a>
+
+### fetch_querit_content
+
+```python
+def fetch_querit_content(
+    self,
+    urls: List[str],
+    content_format: Literal['text', 'markdown', 'html'] = 'markdown',
+    crawl_timeout: int = 10,
+    extras_meta: bool = False,
+) -> Dict[str, Any]:
+```
+
+Use Querit contents API to crawl web pages and return their full
+content.
+
+Querit (https://www.querit.ai) crawls the given URLs and returns the
+page body as text, markdown or HTML. This is typically used after
+`search_querit` to read the full text behind the result URLs, since
+search results only contain short snippets.
+
+**Parameters:**
+
+- **urls** (List[str]): URLs of the pages to crawl. At least 1 and at most 10 URLs per call.
+- **content_format** (Literal['text', 'markdown', 'html']): The format of the returned page content. Prefer "markdown" or "text"; "html" returns the raw page and can be tens of times larger. (default: :obj:`"markdown"`)
+- **crawl_timeout** (int): The per-page crawl timeout in seconds, from 1 to 60. (default: :obj:`10`)
+- **extras_meta** (bool): Whether to also return page metadata such as title, publish time and site name. (default: :obj:`False`)
+
+**Returns:**
+
+  Dict[str, Any]: A dictionary containing either:
+
+- 'results': A list of dictionaries, each with:
+
+- 'result_id': The index of the result (starting from 1).
+- 'id': The fetch id, matching the id in 'statuses'.
+- 'url': The URL of the crawled page.
+- 'content': The page content in the requested format. A URL that could not be crawled is still returned here with an empty 'content', so check 'status' before treating the page as empty.
+- 'status': "success" or "failed" for this URL.
+- 'title', 'publish_time', 'site_name', 'site_icon': Page metadata, only present when `extras_meta` is True.
+
+- 'statuses': The raw per-URL status list from the API.
+- 'search_id': A unique request reference ID.
+- 'search_time': The server-side crawl time in seconds.
+- or 'error': An error message if something went wrong.
+
+<a id="camel.toolkits.search_toolkit.SearchToolkit.search_perplexity"></a>
+
+### search_perplexity
+
+```python
+def search_perplexity(
+    self,
+    query: Union[str, List[str]],
+    max_results: int = 10,
+    max_tokens: Optional[int] = None,
+    max_tokens_per_page: Optional[int] = None,
+    country: Optional[str] = None,
+    search_recency_filter: Optional[Literal['hour', 'day', 'week', 'month', 'year']] = None,
+    search_domain_filter: Optional[List[str]] = None,
+    search_language_filter: Optional[List[str]] = None,
+    extra_params: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+```
+
+Use Perplexity Search API to retrieve web search results.
+
+See https://docs.perplexity.ai/api-reference/search-post for details.
+
+**Parameters:**
+
+- **query** (Union[str, List[str]]): The search query string, or a list of search query strings.
+- **max_results** (int): Maximum number of results to return. Must be between 1 and 20. (default: :obj:`10`)
+- **max_tokens** (Optional[int]): Maximum tokens for context (between 1 and 1,000,000). (default: :obj:`None`)
+- **max_tokens_per_page** (Optional[int]): Maximum number of tokens to include from each result page (between 1 and 1,000,000). (default: :obj:`None`)
+- **country** (Optional[str]): ISO 3166-1 alpha-2 country code used to bias results to a specific country. (default: :obj:`None`)
+- **search_recency_filter** (Optional[Literal['hour', 'day', 'week', 'month', 'year']]): Filter results by recency. (default: :obj:`None`)
+- **search_domain_filter** (Optional[List[str]]): Up to 20 domains to restrict the search to. (default: :obj:`None`)
+- **search_language_filter** (Optional[List[str]]): ISO 639-1 language codes to restrict the search to. (default: :obj:`None`)
+- **extra_params** (Optional[Dict[str, Any]]): Additional request body parameters supported by the Perplexity Search API. Explicit arguments take precedence when keys overlap. (default: :obj:`None`)
+
+**Returns:**
+
+  Dict[str, Any]: The Perplexity Search API response. On success, contains a `results` list (each entry includes `title`, `url`, `snippet`, and may include `date` and `last_updated`) along with `id` and `server_time` fields. On failure, returns a dictionary with an `error` key.
 
 <a id="camel.toolkits.search_toolkit.SearchToolkit.get_tools"></a>
 

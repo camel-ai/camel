@@ -16,6 +16,8 @@ from .aiml_model import AIMLModel
 from .amd_model import AMDModel
 from .anthropic_model import AnthropicModel
 from .atlascloud_model import AtlasCloudModel
+from .avian_model import AvianModel
+from .aws_bedrock_converse_model import AWSBedrockConverseModel
 from .aws_bedrock_model import AWSBedrockModel
 from .azure_openai_model import AzureOpenAIModel
 from .base_audio_model import BaseAudioModel
@@ -48,6 +50,7 @@ from .openai_audio_models import OpenAIAudioModels
 from .openai_compatible_model import OpenAICompatibleModel
 from .openai_model import OpenAIModel
 from .openrouter_model import OpenRouterModel
+from .orcarouter_model import OrcaRouterModel
 from .ppio_model import PPIOModel
 from .qianfan_model import QianfanModel
 from .qwen_model import QwenModel
@@ -60,16 +63,19 @@ from .togetherai_model import TogetherAIModel
 from .vllm_model import VLLMModel
 from .volcano_model import VolcanoModel
 from .watsonx_model import WatsonXModel
+from .xai_model import XAIModel
 from .yi_model import YiModel
 from .zhipuai_model import ZhipuAIModel
 
 __all__ = [
     'AIMLModel',
     'AMDModel',
+    'AWSBedrockConverseModel',
     'AWSBedrockModel',
     'AihubMixModel',
     'AnthropicModel',
     'AtlasCloudModel',
+    'AvianModel',
     'AzureOpenAIModel',
     'BaseAudioModel',
     'BaseModelBackend',
@@ -102,6 +108,7 @@ __all__ = [
     'OpenAICompatibleModel',
     'OpenAIModel',
     'OpenRouterModel',
+    'OrcaRouterModel',
     'PPIOModel',
     'QianfanModel',
     'QwenModel',
@@ -114,6 +121,7 @@ __all__ = [
     'VLLMModel',
     'VolcanoModel',
     'WatsonXModel',
+    'XAIModel',
     'YiModel',
     'ZhipuAIModel',
 ]

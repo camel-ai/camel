@@ -17,6 +17,7 @@ import asyncio
 import atexit
 import base64
 import concurrent.futures
+import copy
 import functools
 import hashlib
 import inspect
@@ -30,6 +31,8 @@ import threading
 import time
 import uuid
 import warnings
+from contextlib import aclosing
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -56,6 +59,11 @@ from openai import (
 )
 from pydantic import BaseModel, ValidationError
 
+try:
+    from anthropic import RateLimitError as AnthropicRateLimitError
+except ImportError:
+    AnthropicRateLimitError = None  # type: ignore[assignment,misc]
+
 from camel.agents._types import ModelResponse, ToolCallRequest
 from camel.agents._utils import (
     build_default_summary_prompt,
@@ -63,7 +71,6 @@ from camel.agents._utils import (
     convert_to_schema,
     get_info_dict,
     handle_logprobs,
-    safe_model_dump,
 )
 from camel.agents.base import BaseAgent
 from camel.logger import get_logger
@@ -84,6 +91,7 @@ from camel.models import (
     ModelManager,
     ModelProcessingError,
 )
+from camel.models._utils import extract_thinking_from_content
 from camel.prompts import TextPrompt
 from camel.responses import ChatAgentResponse
 from camel.storages import JsonStorage
@@ -101,12 +109,17 @@ from camel.utils import (
     Constants,
     get_model_encoding,
     model_from_json_schema,
+    traceroot,
 )
-from camel.utils.commons import dependencies_required
+from camel.utils import observe as noop_observe
+from camel.utils.commons import dependencies_required, safe_model_dump
 from camel.utils.context_utils import ContextUtility
+from camel.utils.stream_utils import close_async_stream
 from camel.utils.tool_result import ToolResult
 
 if TYPE_CHECKING:
+    from opentelemetry.context import Context  # type: ignore[import]
+
     from camel.terminators import ResponseTerminator
 
 logger = get_logger(__name__)
@@ -136,20 +149,22 @@ try:
 except (ImportError, AttributeError):
     from camel.utils import track_agent
 
-# Langfuse decorator setting
+# Keep the existing Langfuse decorators separate from traceroot.
+observe = noop_observe
 if os.environ.get("LANGFUSE_ENABLED", "False").lower() == "true":
     try:
-        from langfuse.decorators import observe
-    except ImportError:
-        from camel.utils import observe
-elif os.environ.get("TRACEROOT_ENABLED", "False").lower() == "true":
-    try:
-        from traceroot import trace as observe  # type: ignore[import]
-    except ImportError:
-        from camel.utils import observe
-else:
-    from camel.utils import observe
+        from langfuse.decorators import observe as langfuse_observe
 
+        observe = langfuse_observe
+    except ImportError:
+        pass
+
+
+# Collect rate-limit error types from whichever provider SDKs are installed.
+# RateLimitError from openai is always present; anthropic's is optional.
+_RATE_LIMIT_ERRORS: tuple = tuple(
+    e for e in [RateLimitError, AnthropicRateLimitError] if e is not None
+)
 
 SIMPLE_FORMAT_PROMPT = TextPrompt(
     textwrap.dedent(
@@ -286,11 +301,17 @@ class StreamingChatAgentResponse:
             # If already consumed, iterate over stored responses
             yield from self._responses
         else:
-            # If not consumed, consume and yield
+            # A preview may stop iterating and read the final response later.
             for response in self._generator:
                 self._responses.append(response)
                 self._current_response = response
                 yield response
+            self._consumed = True
+
+    def close(self) -> None:
+        r"""Release an unfinished stream without consuming more tokens."""
+        if not self._consumed:
+            self._generator.close()
             self._consumed = True
 
     def __getattr__(self, name):
@@ -318,6 +339,7 @@ class AsyncStreamingChatAgentResponse:
         self._current_response: Optional[ChatAgentResponse] = None
         self._responses: List[ChatAgentResponse] = []
         self._consumed = False
+        self._close_lock = asyncio.Lock()
 
     async def _ensure_latest_response(self):
         r"""Ensure the latest response by consuming the async generator."""
@@ -358,6 +380,13 @@ class AsyncStreamingChatAgentResponse:
                 self._consumed = True
 
             return _consume_and_yield()
+
+    async def aclose(self) -> None:
+        r"""Release an unfinished stream without consuming more tokens."""
+        async with self._close_lock:
+            if not self._consumed:
+                await self._async_generator.aclose()
+                self._consumed = True
 
 
 @track_agent(name="ChatAgent")
@@ -451,6 +480,12 @@ class ChatAgent(BaseAgent):
         step_timeout (Optional[float], optional): Timeout in seconds for the
             entire step operation. If None, no timeout is applied.
             (default: :obj:`None`)
+        on_request_usage (Optional[Callable[[Dict[str, Any]], Any]],
+            optional): Callback triggered after each LLM request completes.
+            Useful for real-time token metering within a single step loop.
+            The callback receives a payload with per-request usage and
+            cumulative step usage.
+            (default: :obj:`None`)
         stream_accumulate (Optional[bool], optional): When True, partial
             streaming updates return accumulated content. When False, partial
             updates return only the incremental delta (recommended).
@@ -461,6 +496,12 @@ class ChatAgent(BaseAgent):
             context window that can be occupied by summary information. Used
             to limit how much of the model's context is reserved for
             summarization results. (default: :obj:`0.6`)
+        tool_log_dir (Optional[Union[str, Path]]): Directory used to save full
+            tool outputs when they are truncated. If `None`, full outputs are
+            not saved. Saved files contain raw tool output and are not removed
+            automatically, so use an appropriately protected directory. Paths
+            refer to the host running the agent and may not be accessible
+            inside sandboxed tools. (default: :obj:`None`)
     """
 
     def __init__(
@@ -506,8 +547,10 @@ class ChatAgent(BaseAgent):
         retry_attempts: int = 3,
         retry_delay: float = 1.0,
         step_timeout: Optional[float] = Constants.TIMEOUT_THRESHOLD,
+        on_request_usage: Optional[Callable[[Dict[str, Any]], Any]] = None,
         stream_accumulate: Optional[bool] = None,
         summary_window_ratio: float = 0.6,
+        tool_log_dir: Optional[Union[str, Path]] = None,
     ) -> None:
         if isinstance(model, ModelManager):
             self.model_backend = model
@@ -611,6 +654,11 @@ class ChatAgent(BaseAgent):
         self.stop_event = stop_event
         self.tool_execution_timeout = tool_execution_timeout
         self.mask_tool_output = mask_tool_output
+        self._tool_log_dir = (
+            Path(tool_log_dir).expanduser().resolve()
+            if tool_log_dir is not None
+            else None
+        )
         self._secure_result_store: Dict[str, Any] = {}
         self._secure_result_store_lock = threading.Lock()
         self.pause_event = pause_event
@@ -618,6 +666,7 @@ class ChatAgent(BaseAgent):
         self.retry_attempts = max(1, retry_attempts)
         self.retry_delay = max(0.0, retry_delay)
         self.step_timeout = step_timeout
+        self.on_request_usage = on_request_usage
         self._context_utility: Optional[ContextUtility] = None
         self._context_summary_agent: Optional["ChatAgent"] = None
 
@@ -635,6 +684,9 @@ class ChatAgent(BaseAgent):
         r"""Resets the :obj:`ChatAgent` to its initial state."""
         self.terminated = False
         self.init_messages()
+        # Snapshot-clean cache is per-conversation state and must not survive
+        # agent reuse (e.g. pooled workers across different tasks).
+        self._tool_output_history.clear()
         for terminator in self.response_terminators:
             terminator.reset()
 
@@ -1218,6 +1270,254 @@ class ChatAgent(BaseAgent):
         except (TypeError, ValueError):
             return str(result)
 
+    def _update_traceroot_span(
+        self, *, error: Optional[str] = None, **fields: Any
+    ) -> None:
+        r"""Keep tracing failures from interrupting the agent."""
+        if traceroot.update_span is None or not traceroot.tracing_enabled():
+            return
+        try:
+            if error is not None:
+                # Failures returned as data bypass the SDK's exception handler.
+                from opentelemetry import trace  # type: ignore[import]
+
+                trace.get_current_span().set_status(
+                    trace.StatusCode.ERROR, error
+                )
+            output = fields.get("output")
+            if output is not None and not isinstance(
+                output, (str, int, float)
+            ):
+                # The SDK can inspect private fields of custom objects,
+                # including secrets nested inside a tool result.
+                fields["output"] = self._serialize_tool_result(output)
+            traceroot.update_span(**fields)
+        except Exception:
+            logger.warning("Failed to update traceroot span", exc_info=True)
+
+    def _start_agent_trace(
+        self, message: Union[BaseMessage, str], session_id: str
+    ) -> None:
+        if not traceroot.tracing_enabled():
+            return
+        try:
+            traceroot.sdk.update_current_trace(session_id=session_id)
+        except Exception:
+            logger.warning("Failed to update traceroot session", exc_info=True)
+        self._update_traceroot_span(
+            input=message.content
+            if isinstance(message, BaseMessage)
+            else message,
+            metadata=self._agent_trace_metadata(),
+        )
+
+    def _agent_trace_metadata(self) -> Dict[str, Any]:
+        metadata: Dict[str, Any] = {
+            "source": "camel",
+            "agent_id": self.agent_id,
+            "agent_type": "camel_chat_agent",
+            "model_type": str(self.model_type),
+        }
+        # Explicit span metadata takes precedence over context attributes
+        # during ingestion. Keep caller metadata and tags alongside CAMEL's.
+        attributes = traceroot.context_attributes()
+        caller_metadata = attributes.get("metadata")
+        if caller_metadata is not None:
+            if isinstance(caller_metadata, str):
+                try:
+                    caller_metadata = json.loads(caller_metadata)
+                except ValueError:
+                    pass
+            metadata["metadata"] = caller_metadata
+        if "tag.tags" in attributes:
+            metadata["tag.tags"] = attributes["tag.tags"]
+        return metadata
+
+    def _finish_agent_trace(
+        self, response: ChatAgentResponse, deltas: Optional[List[str]] = None
+    ) -> None:
+        if not traceroot.tracing_enabled():
+            return
+        if response.terminated:
+            reasons = response.info.get("termination_reasons", [])
+            error = None
+            if "max_tokens_exceeded" in reasons:
+                error = "max_tokens_exceeded"
+            elif response.info.get("error"):
+                error = "Model request failed"
+            self._update_traceroot_span(
+                metadata={
+                    **self._agent_trace_metadata(),
+                    "termination_reasons": reasons,
+                },
+                error=error,
+            )
+        if deltas and (
+            response.info.get("partial")
+            or not response.msgs
+            or not response.msgs[0].content
+        ):
+            self._update_traceroot_span(output="".join(deltas))
+        elif len(response.msgs) == 1:
+            self._update_traceroot_span(output=response.msgs[0].content)
+        elif response.msgs:
+            self._update_traceroot_span(
+                output=[msg.content for msg in response.msgs]
+            )
+
+    def _start_stream_trace(
+        self, name: str, message: Union[BaseMessage, str], session_id: str
+    ) -> Any:
+        from opentelemetry import trace
+
+        # use_span handles exceptions during iteration. A caller closing
+        # the generator between chunks is a normal exit.
+        span = trace.get_tracer(__name__).start_span(
+            name,
+            attributes={
+                **traceroot.context_attributes(),
+                "traceroot.span.type": "agent",
+            },
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+        with trace.use_span(span):
+            self._start_agent_trace(message, session_id)
+        return span
+
+    def _trace_stream(
+        self,
+        stream: Generator[ChatAgentResponse, None, None],
+        message: Union[BaseMessage, str],
+        session_id: str,
+        caller_context: "Context",
+    ) -> Generator[ChatAgentResponse, None, None]:
+        from opentelemetry import trace
+
+        # Only make the agent current while advancing the iterator. The
+        # caller may interleave other agents between two chunks.
+        with traceroot.use_context(caller_context):
+            span = self._start_stream_trace(
+                "ChatAgent.step", message, session_id
+            )
+        deltas: List[str] = []
+        last = None
+        with span:
+            try:
+                while True:
+                    with (
+                        traceroot.use_context(caller_context),
+                        traceroot.use_session(session_id),
+                        trace.use_span(span),
+                    ):
+                        chunk = next(stream, None)
+                        if chunk is None:
+                            if last is not None:
+                                self._finish_agent_trace(last, deltas)
+                            return
+                    last = chunk
+                    if (
+                        chunk.info.get("partial")
+                        and not self.stream_accumulate
+                        and chunk.msgs
+                    ):
+                        deltas.append(chunk.msgs[0].content)
+                    yield chunk
+            finally:
+                with (
+                    traceroot.use_context(caller_context),
+                    traceroot.use_session(session_id),
+                    trace.use_span(span),
+                ):
+                    stream.close()
+
+    async def _trace_astream(
+        self,
+        stream: AsyncGenerator[ChatAgentResponse, None],
+        message: Union[BaseMessage, str],
+        session_id: str,
+        caller_context: "Context",
+    ) -> AsyncGenerator[ChatAgentResponse, None]:
+        from opentelemetry import trace
+
+        with traceroot.use_context(caller_context):
+            span = self._start_stream_trace(
+                "ChatAgent.astep", message, session_id
+            )
+        deltas: List[str] = []
+        last = None
+        with span:
+            try:
+                while True:
+                    with (
+                        traceroot.use_context(caller_context),
+                        traceroot.use_session(session_id),
+                        trace.use_span(span),
+                    ):
+                        chunk = await anext(stream, None)
+                        if chunk is None:
+                            if last is not None:
+                                self._finish_agent_trace(last, deltas)
+                            return
+                    last = chunk
+                    if (
+                        chunk.info.get("partial")
+                        and not self.stream_accumulate
+                        and chunk.msgs
+                    ):
+                        deltas.append(chunk.msgs[0].content)
+                    yield chunk
+            finally:
+                with (
+                    traceroot.use_context(caller_context),
+                    traceroot.use_session(session_id),
+                    trace.use_span(span),
+                ):
+                    await stream.aclose()
+
+    def _save_tool_output_log(
+        self, func_name: str, content: str
+    ) -> Optional[str]:
+        r"""Save full tool output to a .log file when truncation occurs.
+
+        Args:
+            func_name (str): The name of the tool function.
+            content (str): The full serialized tool output to persist.
+
+        Returns:
+            Optional[str]: Absolute path to the saved log file, or None when
+                logging is disabled or saving failed.
+        """
+        log_dir = self._tool_log_dir
+        if log_dir is None:
+            return None
+
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            safe_func_name = re.sub(r"[^A-Za-z0-9_-]+", "_", func_name).strip(
+                "_"
+            )
+            safe_func_name = safe_func_name[:64] or "tool"
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix=f"{safe_func_name}_",
+                suffix=".log",
+                dir=log_dir,
+                delete=False,
+            ) as log_file:
+                log_file.write(content)
+                log_path = Path(log_file.name)
+            logger.info(
+                "Full tool output for '%s' saved to: %s", func_name, log_path
+            )
+            return str(log_path)
+        except Exception as e:
+            logger.warning(
+                "Failed to save tool output log for '%s': %s", func_name, e
+            )
+            return None
+
     def _truncate_tool_result(
         self, func_name: str, result: Any
     ) -> Tuple[Any, bool]:
@@ -1249,10 +1549,19 @@ class ChatAgent(BaseAgent):
         target_tokens = max(max_tokens - 100, 100)
         truncated = serialized[: target_tokens * 3]
 
+        log_ref = ""
+        if self._tool_log_dir is not None:
+            log_path = self._save_tool_output_log(func_name, serialized)
+            log_ref = (
+                f" Full output saved to: {log_path}"
+                if log_path
+                else " (log saving failed)"
+            )
+
         notice = (
             f"\n\n[TRUNCATED] Tool '{func_name}' output truncated "
             f"({result_tokens} > {max_tokens} tokens). "
-            f"Tool executed successfully."
+            f"Tool executed successfully.{log_ref}"
         )
 
         logger.warning(
@@ -1504,10 +1813,29 @@ class ChatAgent(BaseAgent):
                 return
 
             existing_records = storage.load()
+            existing_record_uuids = {
+                str(record.get("uuid"))
+                for record in existing_records
+                if record.get("uuid") is not None
+            }
+            matched_uuids = [
+                record_uuid
+                for record_uuid in entry.record_uuids
+                if record_uuid in existing_record_uuids
+            ]
+
+            if not matched_uuids:
+                # Record no longer exists in current memory (e.g. after reset).
+                # Skip rewriting to avoid injecting orphan tool messages.
+                entry.cached = True
+                entry.record_uuids = []
+                entry.record_timestamps = []
+                return
+
             updated_records = [
                 record
                 for record in existing_records
-                if record["uuid"] not in entry.record_uuids
+                if str(record.get("uuid")) not in matched_uuids
             ]
             new_record = MemoryRecord(
                 message=cleaned_message,
@@ -1788,6 +2116,7 @@ class ChatAgent(BaseAgent):
                     agent_id=f"{self.agent_id}_context_summarizer",
                     token_limit=self.token_limit,
                     summarize_threshold=None,
+                    on_request_usage=self.on_request_usage,
                 )
             else:
                 self._context_summary_agent.reset()
@@ -2081,6 +2410,7 @@ class ChatAgent(BaseAgent):
                     agent_id=f"{self.agent_id}_context_summarizer",
                     token_limit=self.token_limit,
                     summarize_threshold=None,
+                    on_request_usage=self.on_request_usage,
                 )
             else:
                 self._context_summary_agent.reset()
@@ -2226,6 +2556,7 @@ class ChatAgent(BaseAgent):
                     agent_id=f"{self.agent_id}_context_summarizer",
                     token_limit=self.token_limit,
                     summarize_threshold=None,
+                    on_request_usage=self.on_request_usage,
                 )
             else:
                 self._context_summary_agent.reset()
@@ -2616,7 +2947,10 @@ class ChatAgent(BaseAgent):
             return input_message, response_format, False
 
         # Check if tools are strict mode compatible
-        if self._check_tools_strict_compatibility():
+        if (
+            self._check_tools_strict_compatibility()
+            or self.model_backend.supports_tool_response_format
+        ):
             return input_message, response_format, False
 
         # Tools are not strict compatible, convert to prompt
@@ -2821,28 +3155,61 @@ class ChatAgent(BaseAgent):
 
         stream = self.model_backend.model_config_dict.get("stream", False)
 
+        session_id = traceroot.session_id(self.agent_id)
         if stream:
-            # Return wrapped generator that has ChatAgentResponse interface
             generator = self._stream(input_message, response_format)
+            if traceroot.tracing_enabled():
+                generator = self._trace_stream(
+                    generator,
+                    input_message,
+                    session_id,
+                    traceroot.capture_context(),
+                )
             return StreamingChatAgentResponse(generator)
 
-        # Execute with timeout if configured
+        with traceroot.use_session(session_id):
+            return self._step_non_streaming(
+                input_message, response_format, session_id
+            )
+
+    @traceroot.observe(
+        name="ChatAgent.step",
+        type="agent",
+        capture_input=False,
+        capture_output=False,
+    )
+    def _step_non_streaming(
+        self,
+        input_message: Union[BaseMessage, str],
+        response_format: Optional[Type[BaseModel]],
+        session_id: str,
+    ) -> ChatAgentResponse:
+        r"""Trace the outcome seen by the caller, including timeouts."""
+        self._start_agent_trace(input_message, session_id)
         if self.step_timeout is not None:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=1
             ) as executor:
-                future = executor.submit(
+                step = functools.partial(
                     self._step_impl, input_message, response_format
                 )
+                if traceroot.update_span is not None:
+                    # Keep the agent span active in the worker thread.
+                    future = executor.submit(copy_context().run, step)
+                else:
+                    future = executor.submit(step)
                 try:
-                    return future.result(timeout=self.step_timeout)
+                    response = future.result(timeout=self.step_timeout)
                 except concurrent.futures.TimeoutError:
                     future.cancel()
                     raise TimeoutError(
                         f"Step timed out after {self.step_timeout}s"
                     )
         else:
-            return self._step_impl(input_message, response_format)
+            response = self._step_impl(input_message, response_format)
+
+        self._finish_agent_trace(response)
+        return response
 
     def _step_impl(
         self,
@@ -2936,6 +3303,12 @@ class ChatAgent(BaseAgent):
             # Accumulate API token usage
             self._update_token_usage_tracker(
                 step_token_usage, response.usage_dict
+            )
+            self._emit_request_usage(
+                usage_dict=response.usage_dict,
+                step_usage=step_token_usage.copy(),
+                request_index=iteration_count,
+                response_id=response.response_id,
             )
 
             # Update token cache from LLM response
@@ -3126,27 +3499,50 @@ class ChatAgent(BaseAgent):
             pass  # Langfuse not available
 
         stream = self.model_backend.model_config_dict.get("stream", False)
+        session_id = traceroot.session_id(self.agent_id)
         if stream:
-            # Return wrapped async generator that is awaitable
-            async_generator = self._astream(input_message, response_format)
-            return AsyncStreamingChatAgentResponse(async_generator)
-        else:
-            if self.step_timeout is not None:
-                try:
-                    return await asyncio.wait_for(
-                        self._astep_non_streaming_task(
-                            input_message, response_format
-                        ),
-                        timeout=self.step_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    raise asyncio.TimeoutError(
-                        f"Async step timed out after {self.step_timeout}s"
-                    )
-            else:
-                return await self._astep_non_streaming_task(
-                    input_message, response_format
+            generator = self._astream(input_message, response_format)
+            if traceroot.tracing_enabled():
+                generator = self._trace_astream(
+                    generator,
+                    input_message,
+                    session_id,
+                    traceroot.capture_context(),
                 )
+            return AsyncStreamingChatAgentResponse(generator)
+
+        with traceroot.use_session(session_id):
+            return await self._astep_non_streaming(
+                input_message, response_format, session_id
+            )
+
+    @traceroot.observe(
+        name="ChatAgent.astep",
+        type="agent",
+        capture_input=False,
+        capture_output=False,
+    )
+    async def _astep_non_streaming(
+        self,
+        input_message: Union[BaseMessage, str],
+        response_format: Optional[Type[BaseModel]],
+        session_id: str,
+    ) -> ChatAgentResponse:
+        self._start_agent_trace(input_message, session_id)
+        task = self._astep_non_streaming_task(input_message, response_format)
+        if self.step_timeout is not None:
+            try:
+                response = await asyncio.wait_for(
+                    task, timeout=self.step_timeout
+                )
+            except asyncio.TimeoutError:
+                raise asyncio.TimeoutError(
+                    f"Async step timed out after {self.step_timeout}s"
+                )
+        else:
+            response = await task
+        self._finish_agent_trace(response)
+        return response
 
     async def _astep_non_streaming_task(
         self,
@@ -3235,6 +3631,12 @@ class ChatAgent(BaseAgent):
             # Accumulate API token usage
             self._update_token_usage_tracker(
                 step_token_usage, response.usage_dict
+            )
+            await self._aemit_request_usage(
+                usage_dict=response.usage_dict,
+                step_usage=step_token_usage.copy(),
+                request_index=iteration_count,
+                response_id=response.response_id,
             )
 
             # Update token cache from LLM response
@@ -3401,6 +3803,83 @@ class ChatAgent(BaseAgent):
         )
         tracker["total_tokens"] += usage_dict.get("total_tokens") or 0
 
+    def _emit_request_usage(
+        self,
+        usage_dict: Dict[str, Any],
+        step_usage: Dict[str, int],
+        request_index: int,
+        response_id: str,
+    ) -> None:
+        if self.on_request_usage is None:
+            return
+
+        payload = self._build_request_usage_payload(
+            usage_dict=usage_dict,
+            step_usage=step_usage,
+            request_index=request_index,
+            response_id=response_id,
+        )
+        try:
+            callback_result = self.on_request_usage(payload)
+            if inspect.isawaitable(callback_result):
+                logger.warning(
+                    "on_request_usage returned awaitable in sync step. "
+                    "Use a sync callback for `step`, or use `astep`."
+                )
+                if inspect.iscoroutine(callback_result):
+                    callback_result.close()
+        except Exception as exc:
+            logger.warning(
+                f"on_request_usage callback failed at request "
+                f"{request_index}: {exc}"
+            )
+
+    async def _aemit_request_usage(
+        self,
+        usage_dict: Dict[str, Any],
+        step_usage: Dict[str, int],
+        request_index: int,
+        response_id: str,
+    ) -> None:
+        if self.on_request_usage is None:
+            return
+
+        payload = self._build_request_usage_payload(
+            usage_dict=usage_dict,
+            step_usage=step_usage,
+            request_index=request_index,
+            response_id=response_id,
+        )
+        try:
+            callback_result = self.on_request_usage(payload)
+            if inspect.isawaitable(callback_result):
+                await callback_result
+        except Exception as exc:
+            logger.warning(
+                f"on_request_usage callback failed at request "
+                f"{request_index}: {exc}"
+            )
+
+    def _build_request_usage_payload(
+        self,
+        usage_dict: Dict[str, Any],
+        step_usage: Dict[str, int],
+        request_index: int,
+        response_id: str,
+    ) -> Dict[str, Any]:
+        usage = usage_dict or {}
+        return {
+            "agent_id": self.agent_id,
+            "request_index": request_index,
+            "response_id": response_id,
+            "request_usage": {
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "total_tokens": int(usage.get("total_tokens") or 0),
+            },
+            "step_usage": step_usage,
+        }
+
     def _convert_to_chatagent_response(
         self,
         response: ModelResponse,
@@ -3469,7 +3948,7 @@ class ChatAgent(BaseAgent):
                 )
                 if response:
                     break
-            except RateLimitError as e:
+            except _RATE_LIMIT_ERRORS as e:  # type: ignore[misc]
                 last_error = e
                 if attempt < self.retry_attempts - 1:
                     delay = min(self.retry_delay * (2**attempt), 60.0)
@@ -3531,7 +4010,7 @@ class ChatAgent(BaseAgent):
                 )
                 if response:
                     break
-            except RateLimitError as e:
+            except _RATE_LIMIT_ERRORS as e:  # type: ignore[misc]
                 last_error = e
                 if attempt < self.retry_attempts - 1:
                     delay = min(self.retry_delay * (2**attempt), 60.0)
@@ -3896,7 +4375,25 @@ class ChatAgent(BaseAgent):
             info=info,
         )
 
+    def _tool_failure(
+        self, detail: str, *, streaming: bool = False
+    ) -> Union[Dict[str, str], str]:
+        r"""Sanitize once, before logging, tracing or updating memory."""
+        message = "Tool execution failed"
+        if streaming:
+            result: Union[Dict[str, str], str] = {
+                "error": message if self.mask_tool_output else detail
+            }
+        else:
+            result = (
+                message if self.mask_tool_output else f"{message}: {detail}"
+            )
+        logger.warning("%s", result)
+        self._update_traceroot_span(output=result, error=message)
+        return result
+
     @observe()
+    @traceroot.observe(type="tool", capture_input=False, capture_output=False)
     def _execute_tool(
         self,
         tool_call_request: ToolCallRequest,
@@ -3915,11 +4412,12 @@ class ChatAgent(BaseAgent):
         tool_call_id = tool_call_request.tool_call_id
         tool = self._internal_tools.get(func_name)
         mask_flag = False
+        result: Any
+        error_msg = None
+        self._update_traceroot_span(name=func_name, input=args)
 
         if tool is None:
             error_msg = f"Tool '{func_name}' not found in registered tools"
-            result = f"Tool execution failed: {error_msg}"
-            logger.warning(error_msg)
         else:
             try:
                 raw_result = tool(**args)
@@ -3934,11 +4432,12 @@ class ChatAgent(BaseAgent):
                 else:
                     result = raw_result
             except Exception as e:
-                # Capture the error message to prevent framework crash
                 error_msg = f"Error executing tool '{func_name}': {e!s}"
-                result = f"Tool execution failed: {error_msg}"
-                logger.warning(f"{error_msg} with result: {result}")
 
+        if error_msg is not None:
+            result = self._tool_failure(error_msg)
+        else:
+            self._update_traceroot_span(output=result)
         return self._record_tool_calling(
             func_name,
             args,
@@ -3948,6 +4447,7 @@ class ChatAgent(BaseAgent):
             extra_content=tool_call_request.extra_content,
         )
 
+    @traceroot.observe(type="tool", capture_input=False, capture_output=False)
     async def _aexecute_tool(
         self,
         tool_call_request: ToolCallRequest,
@@ -3959,11 +4459,12 @@ class ChatAgent(BaseAgent):
         tool_call_id = tool_call_request.tool_call_id
         tool = self._internal_tools.get(func_name)
         mask_flag = False
+        result: Any
+        error_msg = None
+        self._update_traceroot_span(name=func_name, input=args)
 
         if tool is None:
             error_msg = f"Tool '{func_name}' not found in registered tools"
-            result = f"Tool execution failed: {error_msg}"
-            logger.warning(error_msg)
         else:
             try:
                 # Try different invocation paths in order of preference
@@ -3986,12 +4487,7 @@ class ChatAgent(BaseAgent):
                     raw_result = await tool(**args)
 
                 else:
-                    # Fallback: synchronous call
-                    # Use functools.partial to properly capture args
-                    loop = asyncio.get_running_loop()
-                    raw_result = await loop.run_in_executor(
-                        None, functools.partial(tool, **args)
-                    )
+                    raw_result = await asyncio.to_thread(tool, **args)
 
                 if self.mask_tool_output:
                     with self._secure_result_store_lock:
@@ -4007,8 +4503,11 @@ class ChatAgent(BaseAgent):
             except Exception as e:
                 # Capture the error message to prevent framework crash
                 error_msg = f"Error executing async tool '{func_name}': {e!s}"
-                result = f"Tool execution failed: {error_msg}"
-                logger.warning(f"{error_msg} with result: {result}")
+
+        if error_msg is not None:
+            result = self._tool_failure(error_msg)
+        else:
+            self._update_traceroot_span(output=result)
         return self._record_tool_calling(
             func_name,
             args,
@@ -4088,62 +4587,11 @@ class ChatAgent(BaseAgent):
                 cast(List[MemoryRecord], func_records),
             )
 
+        # Extract and inject images if result is ToolResult
+        images = None
         if isinstance(result, ToolResult) and result.images:
-            try:
-                import base64
-                import io
-
-                try:
-                    from PIL import Image
-                except ImportError:
-                    logger.warning(
-                        f"Tool '{func_name}' returned images but PIL "
-                        "is not installed. Install with: pip install "
-                        "Pillow. Skipping visual context injection."
-                    )
-                    # Continue without injecting images
-                    result = (
-                        result.text if hasattr(result, 'text') else str(result)
-                    )
-                else:
-                    logger.info(
-                        f"Tool '{func_name}' returned ToolResult with "
-                        f"{len(result.images)} image(s), injecting into "
-                        "context"
-                    )
-
-                    # Convert base64 images to PIL Image objects
-                    pil_images: List[Union[Image.Image, str]] = []
-                    for img_data in result.images:
-                        if img_data.startswith('data:image/'):
-                            # Extract base64 data
-                            base64_str = img_data.split(',', 1)[1]
-                            img_bytes = base64.b64decode(base64_str)
-                            pil_img = Image.open(io.BytesIO(img_bytes))
-                            pil_images.append(pil_img)
-
-                    if pil_images:
-                        # Create a user message with the image(s)
-                        visual_msg = BaseMessage.make_user_message(
-                            role_name="Tool",
-                            content=f"[Visual output from {func_name}]",
-                            image_list=pil_images,
-                        )
-
-                        # Inject into conversation context
-                        self.update_memory(
-                            visual_msg,
-                            OpenAIBackendRole.USER,
-                            return_records=False,
-                        )
-                        logger.info(
-                            f"Successfully injected {len(pil_images)} "
-                            "image(s) into agent context"
-                        )
-            except Exception as e:
-                logger.error(
-                    f"Failed to inject visual content from {func_name}: {e}"
-                )
+            images = result.images
+            self._inject_tool_images_into_memory(func_name, result.images)
 
         # Record information about this tool call
         # Note: tool_record contains the original result for the caller,
@@ -4153,9 +4601,66 @@ class ChatAgent(BaseAgent):
             args=args,
             result=result,
             tool_call_id=tool_call_id,
+            images=images,
         )
         self._update_last_tool_call_state(tool_record)
         return tool_record
+
+    def _inject_tool_images_into_memory(
+        self, func_name: str, image_list: List[str]
+    ) -> None:
+        r"""Inject images from a tool result into agent memory.
+
+        Args:
+            func_name (str): The name of the tool that returned images.
+            image_list (List[str]): List of base64-encoded image strings.
+        """
+        try:
+            import base64
+            import io
+
+            try:
+                from PIL import Image
+            except ImportError:
+                logger.warning(
+                    f"Tool '{func_name}' returned images but PIL "
+                    "is not installed. Install with: pip install "
+                    "Pillow. Skipping visual context injection."
+                )
+                return
+
+            logger.info(
+                f"Tool '{func_name}' returned ToolResult with "
+                f"{len(image_list)} image(s), injecting into context"
+            )
+
+            pil_images: List[Union[Image.Image, str]] = []
+            for img_data in image_list:
+                if img_data.startswith('data:image/'):
+                    base64_str = img_data.split(',', 1)[1]
+                    img_bytes = base64.b64decode(base64_str)
+                    pil_img = Image.open(io.BytesIO(img_bytes))
+                    pil_images.append(pil_img)
+
+            if pil_images:
+                visual_msg = BaseMessage.make_user_message(
+                    role_name="Tool",
+                    content=f"[Visual output from {func_name}]",
+                    image_list=pil_images,
+                )
+                self.update_memory(
+                    visual_msg,
+                    OpenAIBackendRole.USER,
+                    return_records=False,
+                )
+                logger.info(
+                    f"Successfully injected {len(pil_images)} "
+                    "image(s) into agent context"
+                )
+        except Exception as e:
+            logger.error(
+                f"Failed to inject visual content from {func_name}: {e}"
+            )
 
     def _stream(
         self,
@@ -4294,16 +4799,31 @@ class ChatAgent(BaseAgent):
                     and not isinstance(response, ChatCompletion)
                 )
             ):
-                (
-                    stream_completed,
-                    tool_calls_complete,
-                ) = yield from self._process_stream_chunks_with_accumulator(
+                request_token_usage = self._create_token_usage_tracker()
+                chunks = self._process_stream_chunks_with_accumulator(
                     response,  # type: ignore[arg-type]
                     content_accumulator,
                     accumulated_tool_calls,
                     tool_call_records,
+                    request_token_usage,
                     step_token_usage,
                     response_format,
+                )
+                try:
+                    (
+                        stream_completed,
+                        tool_calls_complete,
+                        request_response_id,
+                    ) = yield from chunks
+                finally:
+                    close = getattr(response, "close", None)
+                    if callable(close):
+                        close()
+                self._emit_request_usage(
+                    usage_dict=request_token_usage,
+                    step_usage=step_token_usage.copy(),
+                    request_index=iteration_count,
+                    response_id=request_response_id,
                 )
 
                 if tool_calls_complete:
@@ -4340,6 +4860,7 @@ class ChatAgent(BaseAgent):
             elif hasattr(response, '__enter__') and not hasattr(
                 response, '__iter__'
             ):
+                request_token_usage = self._create_token_usage_tracker()
                 # Handle structured output stream (ChatCompletionStreamManager)
                 # This catches context managers that aren't iterators
                 with response as stream:  # type: ignore[union-attr]
@@ -4396,17 +4917,27 @@ class ChatAgent(BaseAgent):
 
                         self.record_message(final_message)
 
-                        # Create final response
+                        request_usage = (
+                            safe_model_dump(final_completion.usage)
+                            if final_completion.usage
+                            else {}
+                        )
+                        self._update_token_usage_tracker(
+                            request_token_usage,
+                            request_usage,
+                        )
+                        self._update_token_usage_tracker(
+                            step_token_usage,
+                            request_usage,
+                        )
+
+                        # Create final response with cumulative step usage.
                         final_response = ChatAgentResponse(
                             msgs=[final_message],
                             terminated=False,
                             info={
                                 "id": final_completion.id or "",
-                                "usage": safe_model_dump(
-                                    final_completion.usage
-                                )
-                                if final_completion.usage
-                                else {},
+                                "usage": step_token_usage.copy(),
                                 "finish_reasons": [
                                     choice.finish_reason or "stop"
                                     for choice in final_completion.choices
@@ -4418,7 +4949,16 @@ class ChatAgent(BaseAgent):
                                 "external_tool_requests": None,
                                 "streaming": False,
                                 "partial": False,
+                                "stream_accumulate_mode": "accumulate"
+                                if self.stream_accumulate
+                                else "delta",
                             },
+                        )
+                        self._emit_request_usage(
+                            usage_dict=request_token_usage,
+                            step_usage=step_token_usage.copy(),
+                            request_index=iteration_count,
+                            response_id=final_completion.id or "",
                         )
                         yield final_response
                         break
@@ -4434,14 +4974,23 @@ class ChatAgent(BaseAgent):
                 model_response = self._handle_batch_response(
                     response  # type: ignore[arg-type]
                 )
+                self._update_token_usage_tracker(
+                    step_token_usage, model_response.usage_dict
+                )
+                self._emit_request_usage(
+                    usage_dict=model_response.usage_dict,
+                    step_usage=step_token_usage.copy(),
+                    request_index=iteration_count,
+                    response_id=model_response.response_id,
+                )
                 yield self._convert_to_chatagent_response(
                     model_response,
                     tool_call_records,
                     num_tokens,
                     None,
-                    model_response.usage_dict.get("prompt_tokens", 0),
-                    model_response.usage_dict.get("completion_tokens", 0),
-                    model_response.usage_dict.get("total_tokens", 0),
+                    step_token_usage["prompt_tokens"],
+                    step_token_usage["completion_tokens"],
+                    step_token_usage["total_tokens"],
                 )
                 accumulated_tool_calls.clear()
                 break
@@ -4452,15 +5001,18 @@ class ChatAgent(BaseAgent):
         content_accumulator: StreamContentAccumulator,
         accumulated_tool_calls: Dict[str, Any],
         tool_call_records: List[ToolCallingRecord],
+        request_token_usage: Dict[str, int],
         step_token_usage: Dict[str, int],
         response_format: Optional[Type[BaseModel]] = None,
-    ) -> Generator[ChatAgentResponse, None, Tuple[bool, bool]]:
+    ) -> Generator[ChatAgentResponse, None, Tuple[bool, bool, str]]:
         r"""Process streaming chunks with content accumulator."""
 
         tool_calls_complete = False
         stream_completed = False
+        last_response_id = ""
 
         for chunk in stream:
+            last_response_id = getattr(chunk, 'id', '') or last_response_id
             has_choices = bool(chunk.choices and len(chunk.choices) > 0)
 
             # Process chunk delta
@@ -4539,6 +5091,16 @@ class ChatAgent(BaseAgent):
                             content_accumulator.get_full_reasoning_content()
                             or None
                         )
+
+                        # Extract <think> tags from accumulated
+                        # streaming content when reasoning_content
+                        # is not already set by the model.
+                        final_content, final_reasoning = (
+                            extract_thinking_from_content(
+                                final_content, final_reasoning
+                            )
+                        )
+
                         final_message = BaseMessage(
                             role_name=self.role_name,
                             role_type=self.role_type,
@@ -4558,6 +5120,9 @@ class ChatAgent(BaseAgent):
                 # This happens when stream_options={"include_usage": True}
                 # Update the final usage from this chunk
                 self._update_token_usage_tracker(
+                    request_token_usage, safe_model_dump(chunk.usage)
+                )
+                self._update_token_usage_tracker(
                     step_token_usage, safe_model_dump(chunk.usage)
                 )
 
@@ -4570,6 +5135,16 @@ class ChatAgent(BaseAgent):
                             content_accumulator.get_full_reasoning_content()
                             or None
                         )
+
+                        # Extract <think> tags from accumulated
+                        # streaming content when reasoning_content
+                        # is not already set by the model.
+                        final_content, final_reasoning = (
+                            extract_thinking_from_content(
+                                final_content, final_reasoning
+                            )
+                        )
+
                         # In delta mode, final response content should be empty
                         # since all content was already yielded incrementally
                         display_content = (
@@ -4606,6 +5181,9 @@ class ChatAgent(BaseAgent):
                                 "external_tool_requests": None,
                                 "streaming": False,
                                 "partial": False,
+                                "stream_accumulate_mode": "accumulate"
+                                if self.stream_accumulate
+                                else "delta",
                             },
                         )
                         yield final_response
@@ -4615,7 +5193,7 @@ class ChatAgent(BaseAgent):
                 # consuming remaining chunks to capture final metadata.
                 continue
 
-        return stream_completed, tool_calls_complete
+        return stream_completed, tool_calls_complete, last_response_id
 
     def _accumulate_tool_calls(
         self,
@@ -4783,9 +5361,13 @@ class ChatAgent(BaseAgent):
                 )
 
                 # Submit tool execution (non-blocking)
-                future = executor.submit(
-                    self._execute_tool_from_stream_data, tool_call_data
-                )
+                execute = self._execute_tool_from_stream_data
+                if traceroot.update_span is not None:
+                    future = executor.submit(
+                        copy_context().run, execute, tool_call_data
+                    )
+                else:
+                    future = executor.submit(execute, tool_call_data)
                 futures_map[future] = (function_name, tool_call_data)
 
             # Wait for all futures to complete (or timeout)
@@ -4819,6 +5401,7 @@ class ChatAgent(BaseAgent):
         return
         yield  # This line is never reached but makes this a generator function
 
+    @traceroot.observe(type="tool", capture_input=False, capture_output=False)
     def _execute_tool_from_stream_data(
         self, tool_call_data: Dict[str, Any]
     ) -> Optional[ToolCallingRecord]:
@@ -4834,6 +5417,7 @@ class ChatAgent(BaseAgent):
             args = json.loads(tool_call_data['function']['arguments'])
             tool_call_id = tool_call_data['id']
             extra_content = tool_call_data.get('extra_content')
+            self._update_traceroot_span(name=function_name, input=args)
 
             if function_name in self._internal_tools:
                 tool = self._internal_tools[function_name]
@@ -4878,21 +5462,30 @@ class ChatAgent(BaseAgent):
                     # Record only the tool result message
                     self.update_memory(func_msg, OpenAIBackendRole.FUNCTION)
 
+                    # Extract and inject images if result is ToolResult
+                    images = None
+                    if isinstance(result, ToolResult) and result.images:
+                        images = result.images
+                        self._inject_tool_images_into_memory(
+                            function_name, result.images
+                        )
+
                     tool_record = ToolCallingRecord(
                         tool_name=function_name,
                         args=args,
                         result=result,
                         tool_call_id=tool_call_id,
+                        images=images,
                     )
                     self._update_last_tool_call_state(tool_record)
+                    self._update_traceroot_span(output=result)
                     return tool_record
 
                 except Exception as e:
                     error_msg = (
                         f"Error executing tool '{function_name}': {e!s}"
                     )
-                    result = {"error": error_msg}
-                    logger.warning(f"{error_msg} with result: {result}")
+                    result = self._tool_failure(error_msg, streaming=True)
 
                     # Record error response
                     func_msg = FunctionCallingMessage(
@@ -4920,8 +5513,7 @@ class ChatAgent(BaseAgent):
                 error_msg = (
                     f"Tool '{function_name}' not found in registered tools"
                 )
-                result = {"error": error_msg}
-                logger.warning(error_msg)
+                result = self._tool_failure(error_msg, streaming=True)
 
                 func_msg = FunctionCallingMessage(
                     role_name=self.role_name,
@@ -4945,9 +5537,12 @@ class ChatAgent(BaseAgent):
                 return tool_record
 
         except Exception as e:
-            logger.error(f"Error processing tool call: {e}")
+            self._tool_failure(
+                f"Error processing tool call: {e}", streaming=True
+            )
             return None
 
+    @traceroot.observe(type="tool", capture_input=False, capture_output=False)
     async def _aexecute_tool_from_stream_data(
         self, tool_call_data: Dict[str, Any]
     ) -> Optional[ToolCallingRecord]:
@@ -4963,6 +5558,7 @@ class ChatAgent(BaseAgent):
             args = json.loads(tool_call_data['function']['arguments'])
             tool_call_id = tool_call_data['id']
             extra_content = tool_call_data.get('extra_content')
+            self._update_traceroot_span(name=function_name, input=args)
 
             if function_name in self._internal_tools:
                 tool = self._internal_tools[function_name]
@@ -4991,12 +5587,7 @@ class ChatAgent(BaseAgent):
                         result = await tool(**args)
 
                     else:
-                        # Fallback: synchronous call
-                        # Use functools.partial to properly capture args
-                        loop = asyncio.get_running_loop()
-                        result = await loop.run_in_executor(
-                            None, functools.partial(tool, **args)
-                        )
+                        result = await asyncio.to_thread(tool, **args)
 
                     # Handle mask_tool_output
                     if self.mask_tool_output:
@@ -5034,21 +5625,30 @@ class ChatAgent(BaseAgent):
                     )
                     self.update_memory(func_msg, OpenAIBackendRole.FUNCTION)
 
+                    # Extract and inject images if result is ToolResult
+                    images = None
+                    if isinstance(result, ToolResult) and result.images:
+                        images = result.images
+                        self._inject_tool_images_into_memory(
+                            function_name, result.images
+                        )
+
                     tool_record = ToolCallingRecord(
                         tool_name=function_name,
                         args=args,
                         result=result,
                         tool_call_id=tool_call_id,
+                        images=images,
                     )
                     self._update_last_tool_call_state(tool_record)
+                    self._update_traceroot_span(output=result)
                     return tool_record
 
                 except Exception as e:
                     error_msg = (
                         f"Error executing async tool '{function_name}': {e!s}"
                     )
-                    result = {"error": error_msg}
-                    logger.warning(f"{error_msg} with result: {result}")
+                    result = self._tool_failure(error_msg, streaming=True)
 
                     # Record error response
                     func_msg = FunctionCallingMessage(
@@ -5075,8 +5675,7 @@ class ChatAgent(BaseAgent):
                 error_msg = (
                     f"Tool '{function_name}' not found in registered tools"
                 )
-                result = {"error": error_msg}
-                logger.warning(error_msg)
+                result = self._tool_failure(error_msg, streaming=True)
 
                 func_msg = FunctionCallingMessage(
                     role_name=self.role_name,
@@ -5100,7 +5699,9 @@ class ChatAgent(BaseAgent):
                 return tool_record
 
         except Exception as e:
-            logger.error(f"Error processing async tool call: {e}")
+            self._tool_failure(
+                f"Error processing async tool call: {e}", streaming=True
+            )
             return None
 
     def _create_error_response(
@@ -5153,11 +5754,13 @@ class ChatAgent(BaseAgent):
 
         # Start async streaming response
         last_response = None
-        async for response in self._astream_response(
+        responses = self._astream_response(
             openai_messages, num_tokens, response_format
-        ):
-            last_response = response
-            yield response
+        )
+        async with aclosing(responses):
+            async for response in responses:
+                last_response = response
+                yield response
 
         # Clean tool call messages from memory after response generation
         if self.prune_tool_calls_from_memory and last_response:
@@ -5221,28 +5824,39 @@ class ChatAgent(BaseAgent):
                     and not isinstance(response, ChatCompletion)
                 )
             ):
+                request_token_usage = self._create_token_usage_tracker()
                 stream_completed = False
                 tool_calls_complete = False
+                request_response_id = ""
 
-                # Process chunks and forward them
-                async for (
-                    item
-                ) in self._aprocess_stream_chunks_with_accumulator(
+                chunks = self._aprocess_stream_chunks_with_accumulator(
                     response,  # type: ignore[arg-type]
                     content_accumulator,
                     accumulated_tool_calls,
                     tool_call_records,
+                    request_token_usage,
                     step_token_usage,
                     response_format,
-                ):
-                    if isinstance(item, tuple):
-                        # This is the final return value (stream_completed,
-                        # tool_calls_complete)
-                        stream_completed, tool_calls_complete = item
-                        break
-                    else:
-                        # This is a ChatAgentResponse to be yielded
-                        yield item
+                )
+                try:
+                    async with aclosing(chunks):
+                        async for item in chunks:
+                            if isinstance(item, tuple):
+                                (
+                                    stream_completed,
+                                    tool_calls_complete,
+                                    request_response_id,
+                                ) = item
+                                break
+                            yield item
+                finally:
+                    await close_async_stream(response)
+                await self._aemit_request_usage(
+                    usage_dict=request_token_usage,
+                    step_usage=step_token_usage.copy(),
+                    request_index=iteration_count,
+                    response_id=request_response_id,
+                )
 
                 if tool_calls_complete:
                     # Clear completed tool calls
@@ -5278,6 +5892,7 @@ class ChatAgent(BaseAgent):
             elif hasattr(response, '__aenter__') and not hasattr(
                 response, '__aiter__'
             ):
+                request_token_usage = self._create_token_usage_tracker()
                 # Handle structured output stream
                 # (AsyncChatCompletionStreamManager)
                 # Catches async context managers that aren't async iterators
@@ -5335,17 +5950,27 @@ class ChatAgent(BaseAgent):
 
                         self.record_message(final_message)
 
-                        # Create final response
+                        request_usage = (
+                            safe_model_dump(final_completion.usage)
+                            if final_completion.usage
+                            else {}
+                        )
+                        self._update_token_usage_tracker(
+                            request_token_usage,
+                            request_usage,
+                        )
+                        self._update_token_usage_tracker(
+                            step_token_usage,
+                            request_usage,
+                        )
+
+                        # Create final response with cumulative step usage.
                         final_response = ChatAgentResponse(
                             msgs=[final_message],
                             terminated=False,
                             info={
                                 "id": final_completion.id or "",
-                                "usage": safe_model_dump(
-                                    final_completion.usage
-                                )
-                                if final_completion.usage
-                                else {},
+                                "usage": step_token_usage.copy(),
                                 "finish_reasons": [
                                     choice.finish_reason or "stop"
                                     for choice in final_completion.choices
@@ -5357,7 +5982,16 @@ class ChatAgent(BaseAgent):
                                 "external_tool_requests": None,
                                 "streaming": False,
                                 "partial": False,
+                                "stream_accumulate_mode": "accumulate"
+                                if self.stream_accumulate
+                                else "delta",
                             },
+                        )
+                        await self._aemit_request_usage(
+                            usage_dict=request_token_usage,
+                            step_usage=step_token_usage.copy(),
+                            request_index=iteration_count,
+                            response_id=final_completion.id or "",
                         )
                         yield final_response
                         break
@@ -5375,14 +6009,23 @@ class ChatAgent(BaseAgent):
                 model_response = self._handle_batch_response(
                     response  # type: ignore[arg-type]
                 )
+                self._update_token_usage_tracker(
+                    step_token_usage, model_response.usage_dict
+                )
+                await self._aemit_request_usage(
+                    usage_dict=model_response.usage_dict,
+                    step_usage=step_token_usage.copy(),
+                    request_index=iteration_count,
+                    response_id=model_response.response_id,
+                )
                 yield self._convert_to_chatagent_response(
                     model_response,
                     tool_call_records,
                     num_tokens,
                     None,
-                    model_response.usage_dict.get("prompt_tokens", 0),
-                    model_response.usage_dict.get("completion_tokens", 0),
-                    model_response.usage_dict.get("total_tokens", 0),
+                    step_token_usage["prompt_tokens"],
+                    step_token_usage["completion_tokens"],
+                    step_token_usage["total_tokens"],
                 )
                 accumulated_tool_calls.clear()
                 break
@@ -5487,17 +6130,22 @@ class ChatAgent(BaseAgent):
         content_accumulator: StreamContentAccumulator,
         accumulated_tool_calls: Dict[str, Any],
         tool_call_records: List[ToolCallingRecord],
+        request_token_usage: Dict[str, int],
         step_token_usage: Dict[str, int],
         response_format: Optional[Type[BaseModel]] = None,
-    ) -> AsyncGenerator[Union[ChatAgentResponse, Tuple[bool, bool]], None]:
+    ) -> AsyncGenerator[
+        Union[ChatAgentResponse, Tuple[bool, bool, str]], None
+    ]:
         r"""Async version of process streaming chunks with
         content accumulator.
         """
 
         tool_calls_complete = False
         stream_completed = False
+        last_response_id = ""
 
         async for chunk in stream:
+            last_response_id = getattr(chunk, 'id', '') or last_response_id
             has_choices = bool(chunk.choices and len(chunk.choices) > 0)
 
             # Process chunk delta
@@ -5574,11 +6222,26 @@ class ChatAgent(BaseAgent):
                     # will handle message recording.
                     final_content = content_accumulator.get_full_content()
                     if final_content.strip() and not accumulated_tool_calls:
+                        final_reasoning = (
+                            content_accumulator.get_full_reasoning_content()
+                            or None
+                        )
+
+                        # Extract <think> tags from accumulated
+                        # streaming content when reasoning_content
+                        # is not already set by the model.
+                        final_content, final_reasoning = (
+                            extract_thinking_from_content(
+                                final_content, final_reasoning
+                            )
+                        )
+
                         final_message = BaseMessage(
                             role_name=self.role_name,
                             role_type=self.role_type,
                             meta_dict={},
                             content=final_content,
+                            reasoning_content=final_reasoning,
                         )
 
                         if response_format:
@@ -5592,6 +6255,9 @@ class ChatAgent(BaseAgent):
                 # This happens when stream_options={"include_usage": True}
                 # Update the final usage from this chunk
                 self._update_token_usage_tracker(
+                    request_token_usage, safe_model_dump(chunk.usage)
+                )
+                self._update_token_usage_tracker(
                     step_token_usage, safe_model_dump(chunk.usage)
                 )
 
@@ -5604,6 +6270,16 @@ class ChatAgent(BaseAgent):
                             content_accumulator.get_full_reasoning_content()
                             or None
                         )
+
+                        # Extract <think> tags from accumulated
+                        # streaming content when reasoning_content
+                        # is not already set by the model.
+                        final_content, final_reasoning = (
+                            extract_thinking_from_content(
+                                final_content, final_reasoning
+                            )
+                        )
+
                         # In delta mode, final response content should be empty
                         # since all content was already yielded incrementally
                         display_content = (
@@ -5640,6 +6316,9 @@ class ChatAgent(BaseAgent):
                                 "external_tool_requests": None,
                                 "streaming": False,
                                 "partial": False,
+                                "stream_accumulate_mode": "accumulate"
+                                if self.stream_accumulate
+                                else "delta",
                             },
                         )
                         yield final_response
@@ -5648,7 +6327,7 @@ class ChatAgent(BaseAgent):
                 continue
 
         # Yield the final status as a tuple
-        yield (stream_completed, tool_calls_complete)
+        yield (stream_completed, tool_calls_complete, last_response_id)
 
     async def _execute_tools_async_with_status_accumulator(
         self,
@@ -5719,6 +6398,15 @@ class ChatAgent(BaseAgent):
                         # Log debug info instead of adding to content
                         logger.info(f"Function output: {result_str}")
 
+                except asyncio.CancelledError:
+                    # as_completed does not cancel the underlying tool tasks.
+                    for task, _ in tool_tasks:
+                        task.cancel()
+                    await asyncio.gather(
+                        *(task for task, _ in tool_tasks),
+                        return_exceptions=True,
+                    )
+                    raise
                 except Exception as e:
                     if isinstance(e, asyncio.TimeoutError):
                         # Log timeout info instead of adding to content
@@ -5792,6 +6480,9 @@ class ChatAgent(BaseAgent):
                 "external_tool_requests": None,
                 "streaming": True,
                 "partial": True,
+                "stream_accumulate_mode": "accumulate"
+                if self.stream_accumulate
+                else "delta",
             },
         )
 
@@ -5867,7 +6558,7 @@ class ChatAgent(BaseAgent):
             external_tools=[
                 schema for schema in self._external_tool_schemas.values()
             ],
-            response_terminators=self.response_terminators,
+            response_terminators=copy.deepcopy(self.response_terminators),
             scheduling_strategy=(
                 self.model_backend.scheduling_strategy.__name__
             ),
@@ -5876,7 +6567,20 @@ class ChatAgent(BaseAgent):
             tool_execution_timeout=self.tool_execution_timeout,
             pause_event=self.pause_event,
             prune_tool_calls_from_memory=self.prune_tool_calls_from_memory,
-            stream_accumulate=self.stream_accumulate,
+            on_request_usage=self.on_request_usage,
+            stream_accumulate=(
+                self.stream_accumulate
+                if self._stream_accumulate_explicit
+                else None
+            ),
+            summarize_threshold=self.summarize_threshold,
+            mask_tool_output=self.mask_tool_output,
+            tool_log_dir=self._tool_log_dir,
+            enable_snapshot_clean=self._enable_snapshot_clean,
+            retry_attempts=self.retry_attempts,
+            retry_delay=self.retry_delay,
+            step_timeout=self.step_timeout,
+            summary_window_ratio=self.summary_window_ratio,
         )
 
         # Copy memory if requested

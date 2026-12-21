@@ -273,9 +273,10 @@ Class for managing conversations of CAMEL Chat Agents.
 - **enable_snapshot_clean** (bool, optional): Whether to clean snapshot markers and references from historical tool outputs in memory. This removes verbose DOM markers (like [ref=...]) from older tool results while keeping the latest output intact for immediate use. (default: :obj:`False`)
 - **retry_attempts** (int, optional): Maximum number of retry attempts for rate limit errors. (default: :obj:`3`)
 - **retry_delay** (float, optional): Initial delay in seconds between retries. Uses exponential backoff. (default: :obj:`1.0`)
-- **step_timeout** (Optional[float], optional): Timeout in seconds for the entire step operation. If None, no timeout is applied. (default: :obj:`None`)
+- **step_timeout** (Optional[float], optional): Timeout in seconds for the entire step operation. If None, no timeout is applied. (default: :obj:`None`) on_request_usage (Optional[Callable[[Dict[str, Any]], Any]], optional): Callback triggered after each LLM request completes. Useful for real-time token metering within a single step loop. The callback receives a payload with per-request usage and cumulative step usage. (default: :obj:`None`)
 - **stream_accumulate** (Optional[bool], optional): When True, partial streaming updates return accumulated content. When False, partial updates return only the incremental delta (recommended). If None, defaults to False with a deprecation warning for users who previously relied on the old default (True). (default: :obj:`None`, which behaves as :obj:`False`)
 - **summary_window_ratio** (float, optional): Maximum fraction of the total context window that can be occupied by summary information. Used to limit how much of the model's context is reserved for summarization results. (default: :obj:`0.6`)
+- **tool_log_dir** (Optional[Union[str, Path]]): Directory used to save full tool outputs when they are truncated. If `None`, full outputs are not saved. Saved files contain raw tool output and are not removed automatically, so use an appropriately protected directory. Paths refer to the host running the agent and may not be accessible inside sandboxed tools. (default: :obj:`None`)
 
 <a id="camel.agents.chat_agent.ChatAgent.__init__"></a>
 
@@ -307,8 +308,10 @@ def __init__(
     retry_attempts: int = 3,
     retry_delay: float = 1.0,
     step_timeout: Optional[float] = Constants.TIMEOUT_THRESHOLD,
+    on_request_usage: Optional[Callable[[Dict[str, Any]], Any]] = None,
     stream_accumulate: Optional[bool] = None,
-    summary_window_ratio: float = 0.6
+    summary_window_ratio: float = 0.6,
+    tool_log_dir: Optional[Union[str, Path]] = None
 ):
 ```
 
@@ -612,6 +615,26 @@ Add a list of tools to the agent.
 ```python
 def _serialize_tool_result(self, result: Any):
 ```
+
+<a id="camel.agents.chat_agent.ChatAgent._save_tool_output_log"></a>
+
+### _save_tool_output_log
+
+```python
+def _save_tool_output_log(self, func_name: str, content: str):
+```
+
+Save full tool output to a .log file when truncation occurs.
+
+**Parameters:**
+
+- **func_name** (str): The name of the tool function.
+- **content** (str): The full serialized tool output to persist.
+
+**Returns:**
+
+  Optional[str]: Absolute path to the saved log file, or None when
+logging is disabled or saving failed.
 
 <a id="camel.agents.chat_agent.ChatAgent._truncate_tool_result"></a>
 
@@ -1236,6 +1259,34 @@ Updates a token usage tracker with values from a usage dictionary.
 - **tracker** (Dict[str, int]): The token usage tracker to update.
 - **usage_dict** (Dict[str, int]): The usage dictionary with new values.
 
+<a id="camel.agents.chat_agent.ChatAgent._emit_request_usage"></a>
+
+### _emit_request_usage
+
+```python
+def _emit_request_usage(
+    self,
+    usage_dict: Dict[str, Any],
+    step_usage: Dict[str, int],
+    request_index: int,
+    response_id: str
+):
+```
+
+<a id="camel.agents.chat_agent.ChatAgent._build_request_usage_payload"></a>
+
+### _build_request_usage_payload
+
+```python
+def _build_request_usage_payload(
+    self,
+    usage_dict: Dict[str, Any],
+    step_usage: Dict[str, int],
+    request_index: int,
+    response_id: str
+):
+```
+
 <a id="camel.agents.chat_agent.ChatAgent._convert_to_chatagent_response"></a>
 
 ### _convert_to_chatagent_response
@@ -1451,6 +1502,21 @@ Record the tool result in the memory.
   ToolCallingRecord: A struct containing information about
 this tool call.
 
+<a id="camel.agents.chat_agent.ChatAgent._inject_tool_images_into_memory"></a>
+
+### _inject_tool_images_into_memory
+
+```python
+def _inject_tool_images_into_memory(self, func_name: str, image_list: List[str]):
+```
+
+Inject images from a tool result into agent memory.
+
+**Parameters:**
+
+- **func_name** (str): The name of the tool that returned images.
+- **image_list** (List[str]): List of base64-encoded image strings.
+
 <a id="camel.agents.chat_agent.ChatAgent._stream"></a>
 
 ### _stream
@@ -1522,6 +1588,7 @@ def _process_stream_chunks_with_accumulator(
     content_accumulator: StreamContentAccumulator,
     accumulated_tool_calls: Dict[str, Any],
     tool_call_records: List[ToolCallingRecord],
+    request_token_usage: Dict[str, int],
     step_token_usage: Dict[str, int],
     response_format: Optional[Type[BaseModel]] = None
 ):

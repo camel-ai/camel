@@ -14,7 +14,6 @@
 from .base import BaseAgent
 from .chat_agent import ChatAgent
 from .critic_agent import CriticAgent
-from .embodied_agent import EmbodiedAgent
 from .knowledge_graph_agent import KnowledgeGraphAgent
 from .mcp_agent import MCPAgent
 from .repo_agent import RepoAgent
@@ -26,23 +25,18 @@ from .task_agent import (
     TaskPrioritizationAgent,
     TaskSpecifyAgent,
 )
-from .tool_agents.base import BaseToolAgent
-from .tool_agents.hugging_face_tool_agent import HuggingFaceToolAgent
 
 __all__ = [
     'BaseAgent',
-    'BaseToolAgent',
     'ChatAgent',
+    'TaskSpecifyAgent',
+    'TaskPlannerAgent',
+    'TaskCreationAgent',
+    'TaskPrioritizationAgent',
     'CriticAgent',
-    'EmbodiedAgent',
-    'HuggingFaceToolAgent',
+    'RoleAssignmentAgent',
+    'SearchAgent',
     'KnowledgeGraphAgent',
     'MCPAgent',
     'RepoAgent',
-    'RoleAssignmentAgent',
-    'SearchAgent',
-    'TaskCreationAgent',
-    'TaskPlannerAgent',
-    'TaskPrioritizationAgent',
-    'TaskSpecifyAgent',
 ]

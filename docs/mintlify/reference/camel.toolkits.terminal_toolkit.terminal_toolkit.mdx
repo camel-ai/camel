@@ -10,6 +10,24 @@ def _to_plain(text: str):
 
 Convert ANSI text to plain text using rich if available.
 
+<a id="camel.toolkits.terminal_toolkit.terminal_toolkit._default_console_approval"></a>
+
+## _default_console_approval
+
+```python
+def _default_console_approval(command: str):
+```
+
+Ask for approval in a terminal; deny non-interactive input.
+
+**Parameters:**
+
+- **command** (str): The command or process input requesting approval.
+
+**Returns:**
+
+  bool: Whether the user explicitly approved the input.
+
 <a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit"></a>
 
 ## TerminalToolkit
@@ -32,6 +50,8 @@ in either a local or a sandboxed Docker environment.
 - **allowed_commands** (Optional[List[str]]): List of allowed commands when safe_mode is True. If None, uses default safety rules.
 - **clone_current_env** (bool): Whether to clone the current Python environment for local execution. Defaults to False.
 - **install_dependencies** (List): A list of user specified libraries to install.
+- **enable_other_runtimes** (list[Runtime]): List of additional language runtimes to auto-install. Supported values are `__INLINE_CODE_0____INLINE_CODE_1____INLINE_CODE_2____INLINE_CODE_3____INLINE_CODE_4__`.
+- **require_approval** (Optional[Callable[[str], bool]], optional): Callback checked before starting a shell command or sending process input. Receives the sanitized command for :obj:`shell_exec`, or the raw input for :obj:`shell_write_to_process`. Return True to allow it; exceptions propagate without executing the command or input. None disables approval. Pass :obj:`_default_console_approval` for interactive approval; non-interactive applications should provide their own callback. This does not restrict actions performed internally by an approved program or replace sandbox isolation. (default: :obj:`None`)
 
 <a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit.__init__"></a>
 
@@ -48,7 +68,9 @@ def __init__(
     safe_mode: bool = True,
     allowed_commands: Optional[List[str]] = None,
     clone_current_env: bool = False,
-    install_dependencies: Optional[List[str]] = None
+    install_dependencies: Optional[List[str]] = None,
+    enable_other_runtimes: list[Runtime] | None = None,
+    require_approval: Optional[Callable[[str], bool]] = None
 ):
 ```
 
@@ -82,6 +104,36 @@ def _setup_initial_environment(self):
 
 Set up an initial environment with Python 3.10.
 
+<a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit._setup_optional_runtimes"></a>
+
+### _setup_optional_runtimes
+
+```python
+def _setup_optional_runtimes(self, update_callback):
+```
+
+Set up Go and/or Java runtimes if requested.
+
+Stores runtime paths in `__INLINE_CODE_0__` instead of
+mutating the process-global `__INLINE_CODE_1__`, so only commands
+launched by this toolkit instance see the extra paths.
+
+**Parameters:**
+
+- **update_callback**: Callback for status messages.
+
+<a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit._get_env_vars"></a>
+
+### _get_env_vars
+
+```python
+def _get_env_vars(self):
+```
+
+**Returns:**
+
+  dict[str, str]: Environment variables for subprocess.
+
 <a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit._get_venv_path"></a>
 
 ### _get_venv_path
@@ -106,6 +158,40 @@ Write content to log file with optional ANSI stripping.
 
 - **log_file** (str): Path to the log file
 - **content** (str): Content to write
+
+<a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit._docker_exec"></a>
+
+### _docker_exec
+
+```python
+def _docker_exec(self, command: str):
+```
+
+Execute a command in the Docker container and return the result.
+
+Consolidates the repeated `__INLINE_CODE_0__`
+pattern into a single helper, reducing code duplication and improving
+error handling consistency.
+
+**Parameters:**
+
+- **command**: The shell command to execute inside the container.
+- **check_exit_code**: If True, raises RuntimeError on non-zero exit.
+
+**Returns:**
+
+  A tuple of (exit_code, output_bytes). The exit code is `__INLINE_CODE_0__`
+when `__INLINE_CODE_1__` is False.
+
+<a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit._approve_command"></a>
+
+### _approve_command
+
+```python
+def _approve_command(self, command: str):
+```
+
+Check approval for a command or process input.
 
 <a id="camel.toolkits.terminal_toolkit.terminal_toolkit.TerminalToolkit._sanitize_command"></a>
 

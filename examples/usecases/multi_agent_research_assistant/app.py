@@ -12,24 +12,18 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
-import logging
-
 import streamlit as st
 from dotenv import load_dotenv
-
-from camel.logger import set_log_level
-from camel.models import ModelFactory
 from camel.societies import RolePlaying
-from camel.toolkits import (
-    ArxivToolkit,
-    AskNewsToolkit,
-    FileWriteToolkit,
-    GoogleScholarToolkit,
-    LinkedInToolkit,
-    SemanticScholarToolkit,
-    ThinkingToolkit,
-)
+from camel.models import ModelFactory
 from camel.types import ModelPlatformType, ModelType
+from camel.toolkits import (
+    GoogleScholarToolkit, SemanticScholarToolkit, ArxivToolkit,
+    AskNewsToolkit, ThinkingToolkit,
+    FileToolkit, LinkedInToolkit
+)
+from camel.logger import set_log_level
+import logging
 
 logging.basicConfig(level=logging.DEBUG)
 load_dotenv()
@@ -82,7 +76,7 @@ if st.button("Generate Report") and topic:
         *ArxivToolkit().get_tools(),
         *AskNewsToolkit().get_tools(),
         *ThinkingToolkit().get_tools(),
-        *FileWriteToolkit().get_tools(),
+        *FileToolkit().get_tools(),
         *LinkedInToolkit().get_tools(),
     ]
 
