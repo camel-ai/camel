@@ -18,7 +18,7 @@ import json
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -237,6 +237,7 @@ async def _check_direct_model(
             ]
             assert span.parent is None
             attributes = span.attributes
+            assert attributes is not None
             assert attributes["session.id"] == "direct"
             assert attributes["user.id"] == "caller"
             assert json.loads(str(attributes["metadata"])) == {
@@ -325,6 +326,7 @@ async def _check_direct_close(exporter: "InMemorySpanExporter") -> None:
                 traceroot.flush()
                 (span,) = exporter.get_finished_spans()
                 assert span.parent is None
+                assert span.attributes is not None
                 assert span.attributes["traceroot.span.type"] == "llm"
                 # Closing early must not consume the rest of the response.
                 assert span.attributes.get("traceroot.span.output", "") == (
@@ -392,6 +394,7 @@ async def _check_direct_close(exporter: "InMemorySpanExporter") -> None:
             traceroot.flush()
             (span,) = exporter.get_finished_spans()
             assert span.name == "native"
+            assert span.attributes is not None
             assert span.attributes["session.id"] == "direct"
 
 
@@ -449,6 +452,7 @@ async def _check_trace_contexts(exporter: "InMemorySpanExporter") -> None:
             assert (
                 model.parent and model.parent.span_id == root.context.span_id
             )
+            assert root.attributes is not None
             assert (
                 root.attributes["traceroot.trace.session_id"]
                 == "caller-session"
@@ -459,6 +463,7 @@ async def _check_trace_contexts(exporter: "InMemorySpanExporter") -> None:
             assert agent_metadata["metadata"] == {"feature": "agent"}
             assert agent_metadata["tag.tags"] == ["caller-tag"]
             for span in (root, model):
+                assert span.attributes is not None
                 assert span.attributes["session.id"] == "caller-session"
                 assert span.attributes["user.id"] == "caller-user"
                 assert json.loads(str(span.attributes["metadata"])) == {
@@ -489,7 +494,7 @@ async def _check_fallback_usage(exporter: "InMemorySpanExporter") -> None:
 
     def reply(usage: object) -> ChatCompletion:
         return reka._convert_reka_to_openai_response(
-            SimpleNamespace(
+            Mock(
                 id="chat-reka",
                 model="reka-core",
                 usage=usage,
@@ -526,14 +531,17 @@ async def _check_fallback_usage(exporter: "InMemorySpanExporter") -> None:
     spans = [
         span
         for span in exporter.get_finished_spans()
-        if span.attributes.get("traceroot.span.type") == "llm"
+        if (span.attributes or {}).get("traceroot.span.type") == "llm"
     ]
     assert len(spans) == 3
     for span in spans:
+        assert span.attributes is not None
         assert span.attributes["traceroot.span.output"] == "Done"
     for span in spans[:2]:
+        assert span.attributes is not None
         usage = json.loads(str(span.attributes["traceroot.llm.usage"]))
         assert usage["total_tokens"] == 3
+    assert spans[-1].attributes is not None
     assert "traceroot.llm.usage" not in spans[-1].attributes
 
 
@@ -606,9 +614,11 @@ async def _check_fallback_stream_tools(
         models = [
             span
             for span in exporter.get_finished_spans()
-            if span.attributes.get("traceroot.span.type") == "llm"
+            if (span.attributes or {}).get("traceroot.span.type") == "llm"
         ]
         first, last = sorted(models, key=lambda span: span.start_time or 0)
+        assert first.attributes is not None
+        assert last.attributes is not None
         calls = json.loads(str(first.attributes["traceroot.span.output"]))[
             "tool_calls"
         ]
@@ -695,10 +705,11 @@ async def _check_nested_sessions(exporter: "InMemorySpanExporter") -> None:
             agents = [
                 span
                 for span in exporter.get_finished_spans()
-                if span.attributes.get("traceroot.span.type") == "agent"
+                if (span.attributes or {}).get("traceroot.span.type")
+                == "agent"
             ]
             assert [
-                span.attributes["traceroot.trace.session_id"]
+                (span.attributes or {})["traceroot.trace.session_id"]
                 for span in agents
             ] == [
                 "caller",
