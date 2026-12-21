@@ -133,22 +133,6 @@ def extract_tool_call(
         return None
 
 
-def safe_model_dump(obj) -> Dict[str, Any]:
-    r"""Safely dump a Pydantic model to a dictionary.
-
-    This method attempts to use the `model_dump` method if available,
-    otherwise it falls back to the `dict` method.
-    """
-    # Check if the `model_dump` method exists (Pydantic v2)
-    if hasattr(obj, "model_dump"):
-        return obj.model_dump()
-    # Fallback to `dict()` method (Pydantic v1)
-    elif hasattr(obj, "dict"):
-        return obj.dict()
-    else:
-        raise TypeError("The object is not a Pydantic model")
-
-
 def convert_to_function_tool(
     tool: Union[FunctionTool, Callable],
 ) -> FunctionTool:
