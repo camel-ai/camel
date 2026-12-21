@@ -20,6 +20,7 @@ import pytest
 from jsonschema.exceptions import SchemaError
 
 from camel.toolkits import FunctionTool, get_openai_tool_schema
+from camel.toolkits.function_tool import sanitize_and_enforce_required
 from camel.types import RoleType
 from camel.utils import get_pydantic_major_version
 
@@ -520,3 +521,22 @@ def test_parameters_getter_setter():
     with pytest.raises(SchemaError):
         invalid_params = {1, 2, 3}
         add.parameters = invalid_params
+
+
+@pytest.mark.parametrize("additional", [None, True, {"type": "string"}])
+def test_nullable_object_strict_mode(additional):
+    field = {"type": "object", "default": None}
+    if additional is not None:
+        field["additionalProperties"] = additional
+    function = {
+        "strict": True,
+        "parameters": {"type": "object", "properties": {"data": field}},
+    }
+
+    sanitize_and_enforce_required({"function": function})
+
+    assert field["type"] == ["object", "null"]
+    assert field["additionalProperties"] == (
+        False if additional is None else additional
+    )
+    assert function["strict"] is (additional is None)
