@@ -233,7 +233,7 @@ def _check_compat() -> None:
         ]
     )
     sdk.observe.return_value = lambda func: func
-    sdk.get_client.return_value.enabled = False
+    sdk.get_client.return_value.enabled = True
     sys.modules["traceroot"] = sdk
 
     _run_example("224102")
@@ -841,13 +841,32 @@ if __name__ == "__main__":
     )
 
     sink = InMemorySpanExporter()
+    if scenario == "missing_key":
+        # A host application can export spans even when traceroot is off.
+        from opentelemetry import trace
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(sink))
+        trace.set_tracer_provider(provider)
+
     with patch(
         "traceroot.transport.span_processor.OTLPSpanExporter",
         return_value=sink,
     ):
         if scenario == "missing_key":
             _check_inactive_model(scenario)
-            assert not sink.get_finished_spans()
+            with trace.get_tracer(__name__).start_as_current_span("host"):
+                _check_preview_sync()
+                asyncio.run(_check_async_stream_close())
+                with patch(
+                    "httpx.HTTPTransport.handle_request",
+                    return_value=_completion("Done"),
+                ):
+                    assert _agent(False).step("Answer").msg.content == "Done"
+            (parent,) = sink.get_finished_spans()
+            assert parent.name == "host" and not parent.attributes
         elif scenario == "direct_model":
             asyncio.run(_check_direct_model(sink))
         elif scenario == "direct_model_native":
