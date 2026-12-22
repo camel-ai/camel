@@ -68,6 +68,7 @@ CAMEL supports a wide range of models, including [OpenAI’s GPT series](https:/
 | **Nebius**       | [supported models](https://tokenfactory.nebius.com/model-catalog.md) |
 | **OpenRouter**   | [supported models](https://openrouter.ai/models) |
 | **OrcaRouter**   | [supported models](https://www.orcarouter.ai/models) |
+| **bf16.ai**      | [supported models](https://bf16.ai/models) |
 | **PPIO**         | [supported models](https://ppio.com/model-api/console) |
 | **LiteLLM**      | [supported models](https://docs.litellm.ai/docs/providers) |
 | **OpenAI Compatible** | custom OpenAI-compatible endpoints via `OPENAI_COMPATIBLE_MODEL` |
@@ -428,6 +429,43 @@ Integrate your favorite models into CAMEL-AI with straightforward Python calls. 
   ```
 
   **Available Models:** View the full list of models available through OpenRouter at [openrouter.ai/models](https://openrouter.ai/models).
+
+  </Tab>
+
+  <Tab title="bf16.ai">
+
+  [bf16.ai](https://bf16.ai) provides an OpenAI-compatible inference API for 1M-context uncensored open-weight models with zero prompt/response retention (ZDR), tool calling, reasoning, and multimodal vision:
+
+  - **API Key Setup**: Create an API key at [bf16.ai/dashboard/keys](https://bf16.ai/dashboard/keys).
+  - **Model Catalog**: Browse live 1M-context models and pricing at [bf16.ai/models](https://bf16.ai/models).
+  - **API Docs**: Full OpenAI and Anthropic protocol reference at [bf16.ai/docs](https://bf16.ai/docs).
+
+  ```python
+  from camel.agents import ChatAgent
+  from camel.configs import BF16Config
+  from camel.models import ModelFactory
+  from camel.types import ModelPlatformType, ModelType
+
+  model = ModelFactory.create(
+      model_platform=ModelPlatformType.BF16,
+      model_type=ModelType.BF16_DEEPSEEK_V4_1_FLASH_UNCENSORED_FAST,
+      model_config_dict=BF16Config(temperature=0.2).as_dict(),
+  )
+
+  agent = ChatAgent(
+      system_message="You are a helpful assistant.",
+      model=model,
+  )
+
+  response = agent.step("Say hi to CAMEL AI community.")
+  print(response.msgs[0].content)
+  ```
+
+  **Environment Variables:**
+  ```bash
+  export BF16_API_KEY="sk-bf16-v1-..."
+  export BF16_API_BASE_URL="https://api.bf16.ai/v1"  # Optional
+  ```
 
   </Tab>
 
