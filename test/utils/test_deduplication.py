@@ -243,6 +243,19 @@ def test_deduplicate_internally_single_text_validates_threshold():
         )
 
 
+@pytest.mark.parametrize(
+    "embeddings",
+    [[], [[1.0, 0.0], [0.0, 1.0]]],
+)
+def test_deduplicate_internally_single_text_validates_embeddings_length(
+    embeddings,
+):
+    with pytest.raises(ValueError, match="length of 'embeddings'"):
+        deduplicate_internally(
+            texts=["A"], threshold=0.9, embeddings=embeddings
+        )
+
+
 def test_deduplicate_internally_single_text_rejects_unimplemented_strategy():
     with pytest.raises(NotImplementedError):
         deduplicate_internally(
