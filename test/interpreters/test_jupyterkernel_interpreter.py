@@ -15,6 +15,7 @@
 import pytest
 
 from camel.interpreters import JupyterKernelInterpreter
+from camel.interpreters.interpreter_error import InterpreterError
 
 
 @pytest.fixture
@@ -94,3 +95,95 @@ if __name__ == "__main__":
 """
     result = interpreter.run(code, "python")
     assert "ZeroDivisionError: division by zero" in result
+
+
+def _stub_kernel(monkeypatch, interpreter, calls):
+    r"""Replace kernel startup and execution so no real kernel is needed."""
+    monkeypatch.setattr(
+        interpreter, "_initialize_if_needed", lambda: calls.append("init")
+    )
+    monkeypatch.setattr(
+        interpreter,
+        "_execute",
+        lambda code, timeout: calls.append(("execute", code))
+        or f"executed:{code}",
+    )
+
+
+def test_run_declined_does_not_start_kernel(monkeypatch):
+    interpreter = JupyterKernelInterpreter(require_confirm=True)
+    calls = []
+    _stub_kernel(monkeypatch, interpreter, calls)
+    prompts = []
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt="": prompts.append(prompt) or "n"
+    )
+
+    with pytest.raises(InterpreterError) as exc_info:
+        interpreter.run("print('sensitive')")
+
+    assert "Execution halted" in str(exc_info.value)
+    assert len(prompts) == 1
+    assert calls == [], "kernel must not start before confirmation"
+
+
+def test_execute_command_declined_does_not_start_kernel(monkeypatch):
+    interpreter = JupyterKernelInterpreter(require_confirm=True)
+    calls = []
+    _stub_kernel(monkeypatch, interpreter, calls)
+    prompts = []
+    monkeypatch.setattr(
+        "builtins.input", lambda prompt="": prompts.append(prompt) or "n"
+    )
+
+    with pytest.raises(InterpreterError) as exc_info:
+        interpreter.execute_command("touch /tmp/should-not-exist")
+
+    assert "Execution halted" in str(exc_info.value)
+    assert len(prompts) == 1
+    assert calls == [], "kernel must not start before confirmation"
+
+
+def test_run_accepted_executes_code(monkeypatch):
+    interpreter = JupyterKernelInterpreter(require_confirm=True)
+    calls = []
+    _stub_kernel(monkeypatch, interpreter, calls)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+
+    result = interpreter.run("print('ok')")
+
+    assert result == "executed:print('ok')"
+    assert calls == ["init", ("execute", "print('ok')")]
+
+
+def test_confirmation_reprompts_on_invalid_input(monkeypatch):
+    interpreter = JupyterKernelInterpreter(require_confirm=True)
+    calls = []
+    _stub_kernel(monkeypatch, interpreter, calls)
+    answers = iter(["maybe", "y"])
+    prompts = []
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": prompts.append(prompt) or next(answers),
+    )
+
+    result = interpreter.run("print('ok')")
+
+    assert result == "executed:print('ok')"
+    assert prompts == ["Running code? [y/N]:", "Running code? [y/N]:"]
+
+
+def test_no_confirmation_when_disabled(monkeypatch):
+    interpreter = JupyterKernelInterpreter(require_confirm=False)
+    calls = []
+    _stub_kernel(monkeypatch, interpreter, calls)
+
+    def unexpected_prompt(prompt=""):
+        pytest.fail("confirmation prompt shown when require_confirm=False")
+
+    monkeypatch.setattr("builtins.input", unexpected_prompt)
+
+    result = interpreter.run("print('ok')")
+
+    assert result == "executed:print('ok')"
+    assert calls == ["init", ("execute", "print('ok')")]

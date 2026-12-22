@@ -19,6 +19,7 @@ import pytest
 from camel.interpreters import (
     InternalPythonInterpreter,
     InterpreterError,
+    JupyterKernelInterpreter,
     SubprocessInterpreter,
 )
 from camel.toolkits.code_execution import CodeExecutionToolkit
@@ -199,6 +200,20 @@ def test_internal_python_requires_confirmation_by_default():
 
     assert isinstance(toolkit.interpreter, InternalPythonInterpreter)
     assert toolkit.interpreter.require_confirm is True
+
+
+def test_jupyter_requires_confirmation_by_default():
+    toolkit = CodeExecutionToolkit(sandbox="jupyter")
+
+    assert isinstance(toolkit.interpreter, JupyterKernelInterpreter)
+    assert toolkit.interpreter.require_confirm is True
+
+
+def test_jupyter_confirmation_can_be_disabled():
+    toolkit = CodeExecutionToolkit(sandbox="jupyter", require_confirm=False)
+
+    assert isinstance(toolkit.interpreter, JupyterKernelInterpreter)
+    assert toolkit.interpreter.require_confirm is False
 
 
 def test_subprocess_default_confirmation_blocks_code(monkeypatch):
