@@ -901,6 +901,47 @@ class TestGenerateFunctionFromMCPToolContent:
         assert result == "first\nsecond\nthird"
         assert result.split("\n") == ["first", "second", "third"]
 
+    @pytest.mark.asyncio
+    async def test_is_error_raises_runtime_error_with_content(self, client):
+        """MCP tool results with isError=True must raise."""
+        client._session.call_tool.return_value = types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text", text="card declined: insufficient funds"
+                )
+            ],
+            isError=True,
+        )
+        generated = client.generate_function_from_mcp_tool(
+            self._tool("charge")
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "MCP tool 'charge' failed: card declined: insufficient funds"
+            ),
+        ):
+            await generated.async_call()
+
+    @pytest.mark.asyncio
+    async def test_is_error_with_empty_content_raises_runtime_error(
+        self, client
+    ):
+        """Empty error tool results still raise an exception."""
+        client._session.call_tool.return_value = types.CallToolResult(
+            content=[],
+            isError=True,
+        )
+        generated = client.generate_function_from_mcp_tool(
+            self._tool("charge")
+        )
+
+        with pytest.raises(
+            RuntimeError, match="MCP tool 'charge' returned an error"
+        ):
+            await generated.async_call()
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
