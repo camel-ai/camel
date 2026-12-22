@@ -901,6 +901,60 @@ class TestGenerateFunctionFromMCPToolContent:
         assert result == "first\nsecond\nthird"
         assert result.split("\n") == ["first", "second", "third"]
 
+    @pytest.mark.asyncio
+    async def test_embedded_text_resource_returns_resource_text(self, client):
+        """EmbeddedResource with text should return its text."""
+        client._session.call_tool.return_value = types.CallToolResult(
+            content=[
+                types.TextContent(type="text", text="FAQ follows"),
+                types.EmbeddedResource(
+                    type="resource",
+                    resource=types.TextResourceContents(
+                        uri="file:///docs/faq.md",
+                        mimeType="text/markdown",
+                        text="Q: How do I reset? A: Hold the button for 10 s.",
+                    ),
+                ),
+            ]
+        )
+        generated = client.generate_function_from_mcp_tool(
+            self._tool("read_doc")
+        )
+
+        result = await generated.async_call()
+
+        assert (
+            result
+            == "FAQ follows\nQ: How do I reset? A: Hold the button for 10 s."
+        )
+
+    @pytest.mark.asyncio
+    async def test_embedded_blob_resource_returns_uri_and_mime_summary(
+        self, client
+    ):
+        """Binary EmbeddedResource should report URI and MIME type."""
+        client._session.call_tool.return_value = types.CallToolResult(
+            content=[
+                types.EmbeddedResource(
+                    type="resource",
+                    resource=types.BlobResourceContents(
+                        uri="file:///docs/diagram.png",
+                        mimeType="image/png",
+                        blob="aGVsbG8=",
+                    ),
+                ),
+            ]
+        )
+        generated = client.generate_function_from_mcp_tool(
+            self._tool("read_blob")
+        )
+
+        result = await generated.async_call()
+
+        assert (
+            result == "Embedded resource file:///docs/diagram.png (image/png)"
+        )
+
 
 if __name__ == "__main__":
     pytest.main([__file__])
