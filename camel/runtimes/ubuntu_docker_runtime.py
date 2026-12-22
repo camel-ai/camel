@@ -200,8 +200,8 @@ class UbuntuDockerRuntime(DockerRuntime):
             logger.info("API server start result: %s", exec_result)
 
             # Wait for API server to start
-            start_time = time.time()
-            while time.time() - start_time < 10:
+            start_time = time.monotonic()
+            while time.monotonic() - start_time < 10:
                 try:
                     exit_code, curl_result = self.container.exec_run(
                         "curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/docs"
