@@ -462,3 +462,39 @@ def test_gemini_cached_content_merges_with_existing_extra_body():
     assert request_config["extra_body"]["extra_body"]["google"][
         "cached_content"
     ] == ("cachedContents/merge-cache")
+
+
+def test_gemini_model_sets_x_goog_api_client_header():
+    from camel import __version__
+
+    model = GeminiModel(
+        model_type=ModelType.GEMINI_2_5_PRO,
+        api_key="test-key",
+        default_headers={"X-Custom": "1"},
+    )
+    assert (
+        model._client.default_headers["x-goog-api-client"]
+        == f"camel-ai/{__version__}"
+    )
+    assert model._client.default_headers["X-Custom"] == "1"
+    native_headers = model.native_client._api_client._http_options.headers
+    assert native_headers is not None
+    assert f"camel-ai/{__version__}" in native_headers["x-goog-api-client"]
+
+
+@pytest.mark.parametrize(
+    "header_name", ["x-goog-api-client", "X-Goog-Api-Client"]
+)
+def test_gemini_model_preserves_api_client_header(header_name):
+    model = GeminiModel(
+        model_type=ModelType.GEMINI_2_5_PRO,
+        api_key="test-key",
+        default_headers={header_name: "integration/1"},
+    )
+    for client in (model._client, model._async_client):
+        values = [
+            value
+            for name, value in client.default_headers.items()
+            if name.lower() == "x-goog-api-client"
+        ]
+        assert values == ["integration/1"]
