@@ -467,7 +467,7 @@ def _wait_for_server(base_url: str, timeout: Optional[float] = 30) -> None:
     # Set a default value if timeout is None
     actual_timeout = 30 if timeout is None else timeout
 
-    start_time = time.time()
+    start_time = time.monotonic()
     while True:
         try:
             response = requests.get(
@@ -489,13 +489,16 @@ def _wait_for_server(base_url: str, timeout: Optional[float] = 30) -> None:
                 )
                 break
 
-            if time.time() - start_time > actual_timeout:
+            if time.monotonic() - start_time > actual_timeout:
                 raise TimeoutError(
                     f"Server did not become ready within "
                     f"{actual_timeout} seconds"
                 )
+            # Poll once per second instead of spinning while the
+            # endpoint answers with an error status.
+            time.sleep(1)
         except (requests.exceptions.RequestException, TimeoutError) as e:
-            if time.time() - start_time > actual_timeout:
+            if time.monotonic() - start_time > actual_timeout:
                 raise TimeoutError(
                     f"Server did not become ready within "
                     f"{actual_timeout} seconds: {e}"
