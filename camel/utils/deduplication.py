@@ -129,12 +129,37 @@ def deduplicate_internally(
     import numpy as np
     from sklearn.metrics.pairwise import cosine_similarity
 
+    # Validate threshold and strategy before even the empty-input shortcut, and
+    # embedding arguments before the single-text shortcut.
+    if not 0 <= threshold <= 1:
+        raise ValueError("Threshold must be between 0 and 1")
+
+    if strategy == "llm-supervise":
+        # TODO: Implement LLM-supervise deduplication.
+        raise NotImplementedError(
+            "LLM-supervise deduplication is not yet implemented."
+        )
+
     if len(texts) == 0:
         return DeduplicationResult(
             original_texts=[],
             unique_ids=[],
             unique_embeddings_dict={},
             duplicate_to_target_map={},
+        )
+
+    if embedding_instance is None and embeddings is None:
+        raise ValueError(
+            "Either 'embedding_instance' or 'embeddings' must be provided."
+        )
+    if embedding_instance is not None and embeddings is not None:
+        raise ValueError(
+            "Cannot provide both 'embedding_instance' and 'embeddings'. "
+            "Please choose only one way to supply embeddings."
+        )
+    if embeddings is not None and len(embeddings) != len(texts):
+        raise ValueError(
+            "The length of 'embeddings' does not match the length of 'texts'."
         )
 
     if len(texts) == 1:
@@ -149,36 +174,9 @@ def deduplicate_internally(
             duplicate_to_target_map={},
         )
 
-    if strategy == "llm-supervise":
-        # TODO: Implement LLM-supervise deduplication.
-        raise NotImplementedError(
-            "LLM-supervise deduplication is not yet implemented."
-        )
-
-    # Check if the parameters are valid.
-    if not 0 <= threshold <= 1:
-        raise ValueError("Threshold must be between 0 and 1")
-
-    if embedding_instance is None and embeddings is None:
-        raise ValueError(
-            "Either 'embedding_instance' or 'embeddings' must be provided."
-        )
-    if embedding_instance is not None and embeddings is not None:
-        raise ValueError(
-            "Cannot provide both 'embedding_instance' and 'embeddings'. "
-            "Please choose only one way to supply embeddings."
-        )
-
     if embedding_instance is not None:
         # Use Camel's embedding_instance to vectorize.
         embeddings = embedding_instance.embed_list(texts)
-    else:
-        # Use pre-supplied embeddings.
-        if embeddings and len(embeddings) != len(texts):
-            raise ValueError(
-                "The length of 'embeddings' does not match the length "
-                "of 'texts'."
-            )
 
     # Convert embeddings to numpy array for efficient computation
     embeddings_array = np.array(embeddings)
