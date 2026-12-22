@@ -386,10 +386,7 @@ class MCPClient:
             await self._run_operation_with_timeout(
                 self._session.initialize(), timeout=init_timeout
             )
-            tools_response = await self._run_operation_with_timeout(
-                self._session.list_tools(), timeout=init_timeout
-            )
-            self._tools = tools_response.tools if tools_response else []
+            self._tools = await self._fetch_all_tools(init_timeout)
         except BaseException:
             await self._cleanup_connection()
             raise
@@ -442,6 +439,38 @@ class MCPClient:
             with suppress(BaseException):
                 await task
             raise
+
+    async def _fetch_all_tools(self, timeout: float) -> List[types.Tool]:
+        r"""Collect every page of the server's ``tools/list`` result.
+
+        MCP servers may paginate ``tools/list``, and the spec expects the
+        client to send each returned ``nextCursor`` back until the server
+        omits one. Reading only the first page drops every tool after it. A
+        repeated cursor ends the loop so a misbehaving server cannot hang the
+        connection handshake.
+        """
+        if not self._session:
+            return []
+
+        tools: List[types.Tool] = []
+        cursor: Optional[str] = None
+        seen_cursors: Set[str] = set()
+        while True:
+            page = await self._run_operation_with_timeout(
+                self._session.list_tools(cursor=cursor), timeout=timeout
+            )
+            if page is None:
+                break
+            tools.extend(page.tools)
+            cursor = page.nextCursor
+            if (
+                not isinstance(cursor, str)
+                or not cursor
+                or cursor in seen_cursors
+            ):
+                break
+            seen_cursors.add(cursor)
+        return tools
 
     def _simplify_connection_error(self, error: BaseException) -> str:
         r"""Convert complex MCP connection errors to simple, understandable
@@ -644,7 +673,10 @@ class MCPClient:
         if not self._session:
             return "MCP Client is not connected. Call `connection()` first."
         try:
-            return await self._session.list_tools()
+            tools = await self._fetch_all_tools(
+                self._handshake_timeout_seconds
+            )
+            return types.ListToolsResult(tools=tools, nextCursor=None)
         except Exception as e:
             raise e
 
