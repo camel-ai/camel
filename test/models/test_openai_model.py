@@ -14,11 +14,14 @@
 
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
+from camel.agents import ChatAgent
 from camel.configs import ChatGPTConfig
 from camel.models import OpenAIModel
+from camel.models.stub_model import StubTokenCounter
 from camel.types import ModelType
 from camel.utils import OpenAITokenCounter
 
@@ -218,6 +221,61 @@ def test_responses_mode_stream_mapping():
         assert chunks[1].choices[0].delta.content == "!"
         assert chunks[-1].choices[0].finish_reason == "stop"
         assert chunks[-1].usage.total_tokens == 5
+
+
+@pytest.fixture
+def responses_stream():
+    agent = ChatAgent(
+        model=OpenAIModel(
+            ModelType.GPT_4O_MINI,
+            api_key="test",
+            url="https://openai.invalid/v1",
+            model_config_dict={"stream": True},
+            token_counter=StubTokenCounter(),
+            api_mode="responses",
+        ),
+        stream_accumulate=False,
+    )
+    body = httpx.ByteStream(
+        b'event: response.output_text.delta\n'
+        b'data: {"type":"response.output_text.delta","delta":"Hi",'
+        b'"item_id":"msg_1","output_index":0,"content_index":0,'
+        b'"sequence_number":1,"logprobs":[]}\n\n'
+    )
+    response = httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, stream=body
+    )
+    return agent, response
+
+
+def test_responses_stream_close_releases_http_response(responses_stream):
+    agent, http_response = responses_stream
+    with patch(
+        "httpx.HTTPTransport.handle_request", return_value=http_response
+    ):
+        response = agent.step("Hello")
+        chunks = iter(response)
+        assert next(chunks).msg.content == "Hi"
+        assert not http_response.is_closed
+        response.close()
+        assert http_response.is_closed
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_aclose_releases_http_response(
+    responses_stream,
+):
+    agent, http_response = responses_stream
+    with patch(
+        "httpx.AsyncHTTPTransport.handle_async_request",
+        return_value=http_response,
+    ):
+        response = await agent.astep("Hello")
+        chunks = aiter(response)
+        assert (await anext(chunks)).msg.content == "Hi"
+        assert not http_response.is_closed
+        await response.aclose()
+        assert http_response.is_closed
 
 
 def test_responses_stream_tool_call_arguments_not_duplicated():

@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 from typing import Any, Optional
 
+from camel import __version__
 from camel.embeddings.base import BaseEmbedding
 from camel.types import EmbeddingModelType, GeminiEmbeddingTaskType
 from camel.utils import api_keys_required, dependencies_required
@@ -70,7 +71,14 @@ class GeminiEmbedding(BaseEmbedding[str]):
         self._task_type = task_type
 
         # Initialize Gemini client
-        self._client = genai.Client(api_key=self._api_key)
+        from google.genai import types
+
+        self._client = genai.Client(
+            api_key=self._api_key,
+            http_options=types.HttpOptions(
+                headers={"x-goog-api-client": f"camel-ai/{__version__}"}
+            ),
+        )
 
     def embed_list(
         self,

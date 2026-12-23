@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from google.genai.types import CachedContent
 from pydantic import BaseModel
 
+from camel import __version__
 from camel.configs import GeminiConfig
 from camel.logger import get_logger
 from camel.messages import OpenAIMessage
@@ -50,11 +51,6 @@ from camel.utils import (
 if os.environ.get("LANGFUSE_ENABLED", "False").lower() == "true":
     try:
         from langfuse.decorators import observe
-    except ImportError:
-        from camel.utils import observe
-elif os.environ.get("TRACEROOT_ENABLED", "False").lower() == "true":
-    try:
-        from traceroot import trace as observe  # type: ignore[import]
     except ImportError:
         from camel.utils import observe
 else:
@@ -123,6 +119,10 @@ class GeminiModel(OpenAICompatibleModel):
             "https://generativelanguage.googleapis.com/v1beta/openai/",
         )
         timeout = timeout or float(os.environ.get("MODEL_TIMEOUT", 180))
+        headers = dict(kwargs.get("default_headers") or {})
+        if not any(name.lower() == "x-goog-api-client" for name in headers):
+            headers["x-goog-api-client"] = f"camel-ai/{__version__}"
+        kwargs["default_headers"] = headers
         super().__init__(
             model_type=model_type,
             model_config_dict=model_config_dict,
@@ -146,8 +146,14 @@ class GeminiModel(OpenAICompatibleModel):
         """
         if self._native_client is None:
             from google import genai
+            from google.genai import types
 
-            self._native_client = genai.Client(api_key=self._api_key)
+            self._native_client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(
+                    headers={"x-goog-api-client": f"camel-ai/{__version__}"}
+                ),
+            )
         return self._native_client
 
     _TTL_PATTERN = re.compile(r"^\d+s$")
