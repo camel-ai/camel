@@ -1048,12 +1048,32 @@ class ChatAgent(BaseAgent):
 
     def _get_context_with_summarization(
         self,
-    ) -> Tuple[List[OpenAIMessage], int]:
-        r"""Get context and trigger summarization if needed."""
+        iteration_count: int = 0,
+    ) -> Tuple[List[OpenAIMessage], int, int]:
+        r"""Get context and trigger summarization if needed.
+
+        Args:
+            iteration_count (int): Number of model calls already made in the
+                current step. Used to avoid exceeding ``max_iteration`` when
+                triggering automatic summarization. (default: :obj:`0`)
+
+        Returns:
+            Tuple[List[OpenAIMessage], int, int]: The context messages, token
+                count, and updated ``iteration_count`` (incremented by 1 when
+                a summary model call is triggered).
+        """
         openai_messages, num_tokens = self.memory.get_context()
 
         if self.summarize_threshold is None or num_tokens > self.token_limit:
-            return openai_messages, num_tokens
+            return openai_messages, num_tokens, iteration_count
+
+        # Reserve one call for the upcoming step response so summarization
+        # cannot push the total model calls beyond max_iteration.
+        if (
+            self.max_iteration is not None
+            and iteration_count + 2 > self.max_iteration
+        ):
+            return openai_messages, num_tokens, iteration_count
 
         summary_token_count = self._summary_token_count
 
@@ -1066,7 +1086,8 @@ class ChatAgent(BaseAgent):
             self._update_memory_with_summary(
                 summary.get("summary", ""), include_summaries=True
             )
-            return self.memory.get_context()
+            openai_messages, num_tokens = self.memory.get_context()
+            return openai_messages, num_tokens, iteration_count + 1
 
         threshold = self._calculate_next_summary_threshold()
         if num_tokens > threshold:
@@ -1078,18 +1099,39 @@ class ChatAgent(BaseAgent):
             self._update_memory_with_summary(
                 summary.get("summary", ""), include_summaries=False
             )
-            return self.memory.get_context()
+            openai_messages, num_tokens = self.memory.get_context()
+            return openai_messages, num_tokens, iteration_count + 1
 
-        return openai_messages, num_tokens
+        return openai_messages, num_tokens, iteration_count
 
     async def _get_context_with_summarization_async(
         self,
-    ) -> Tuple[List[OpenAIMessage], int]:
-        r"""Async version: get context and trigger summarization if needed."""
+        iteration_count: int = 0,
+    ) -> Tuple[List[OpenAIMessage], int, int]:
+        r"""Async version: get context and trigger summarization if needed.
+
+        Args:
+            iteration_count (int): Number of model calls already made in the
+                current step. Used to avoid exceeding ``max_iteration`` when
+                triggering automatic summarization. (default: :obj:`0`)
+
+        Returns:
+            Tuple[List[OpenAIMessage], int, int]: The context messages, token
+                count, and updated ``iteration_count`` (incremented by 1 when
+                a summary model call is triggered).
+        """
         openai_messages, num_tokens = self.memory.get_context()
 
         if self.summarize_threshold is None or num_tokens > self.token_limit:
-            return openai_messages, num_tokens
+            return openai_messages, num_tokens, iteration_count
+
+        # Reserve one call for the upcoming step response so summarization
+        # cannot push the total model calls beyond max_iteration.
+        if (
+            self.max_iteration is not None
+            and iteration_count + 2 > self.max_iteration
+        ):
+            return openai_messages, num_tokens, iteration_count
 
         summary_token_count = self._summary_token_count
 
@@ -1102,7 +1144,8 @@ class ChatAgent(BaseAgent):
             self._update_memory_with_summary(
                 summary.get("summary", ""), include_summaries=True
             )
-            return self.memory.get_context()
+            openai_messages, num_tokens = self.memory.get_context()
+            return openai_messages, num_tokens, iteration_count + 1
 
         threshold = self._calculate_next_summary_threshold()
         if num_tokens > threshold:
@@ -1114,9 +1157,10 @@ class ChatAgent(BaseAgent):
             self._update_memory_with_summary(
                 summary.get("summary", ""), include_summaries=False
             )
-            return self.memory.get_context()
+            openai_messages, num_tokens = self.memory.get_context()
+            return openai_messages, num_tokens, iteration_count + 1
 
-        return openai_messages, num_tokens
+        return openai_messages, num_tokens, iteration_count
 
     def _calculate_next_summary_threshold(self) -> int:
         r"""Calculate the next token threshold that should trigger
@@ -3278,8 +3322,8 @@ class ChatAgent(BaseAgent):
                         time.sleep(0.001)
 
             try:
-                openai_messages, num_tokens = (
-                    self._get_context_with_summarization()
+                openai_messages, num_tokens, iteration_count = (
+                    self._get_context_with_summarization(iteration_count)
                 )
                 accumulated_context_tokens += num_tokens
             except RuntimeError as e:
@@ -3608,7 +3652,10 @@ class ChatAgent(BaseAgent):
                 (
                     openai_messages,
                     num_tokens,
-                ) = await self._get_context_with_summarization_async()
+                    iteration_count,
+                ) = await self._get_context_with_summarization_async(
+                    iteration_count
+                )
                 accumulated_context_tokens += num_tokens
             except RuntimeError as e:
                 return self._step_terminate(
@@ -4699,7 +4746,7 @@ class ChatAgent(BaseAgent):
 
         # Get context for streaming
         try:
-            openai_messages, num_tokens = (
+            openai_messages, num_tokens, iteration_count = (
                 self._get_context_with_summarization()
             )
         except RuntimeError as e:
@@ -4708,7 +4755,10 @@ class ChatAgent(BaseAgent):
 
         # Start streaming response
         yield from self._stream_response(
-            openai_messages, num_tokens, response_format
+            openai_messages,
+            num_tokens,
+            response_format,
+            iteration_count=iteration_count,
         )
 
     def _get_token_count(self, content: str) -> int:
@@ -4750,6 +4800,7 @@ class ChatAgent(BaseAgent):
         openai_messages: List[OpenAIMessage],
         num_tokens: int,
         response_format: Optional[Type[BaseModel]] = None,
+        iteration_count: int = 0,
     ) -> Generator[ChatAgentResponse, None, None]:
         r"""Internal method to handle streaming responses with tool calls."""
 
@@ -4761,7 +4812,6 @@ class ChatAgent(BaseAgent):
 
         # Create content accumulator for proper content management
         content_accumulator = StreamContentAccumulator()
-        iteration_count = 0
         while True:
             # Check termination condition
             if self.stop_event and self.stop_event.is_set():
@@ -5747,6 +5797,7 @@ class ChatAgent(BaseAgent):
             (
                 openai_messages,
                 num_tokens,
+                iteration_count,
             ) = await self._get_context_with_summarization_async()
         except RuntimeError as e:
             yield self._step_terminate(e.args[1], [], "max_tokens_exceeded")
@@ -5755,7 +5806,10 @@ class ChatAgent(BaseAgent):
         # Start async streaming response
         last_response = None
         responses = self._astream_response(
-            openai_messages, num_tokens, response_format
+            openai_messages,
+            num_tokens,
+            response_format,
+            iteration_count=iteration_count,
         )
         async with aclosing(responses):
             async for response in responses:
@@ -5774,6 +5828,7 @@ class ChatAgent(BaseAgent):
         openai_messages: List[OpenAIMessage],
         num_tokens: int,
         response_format: Optional[Type[BaseModel]] = None,
+        iteration_count: int = 0,
     ) -> AsyncGenerator[ChatAgentResponse, None]:
         r"""Async method to handle streaming responses with tool calls."""
 
@@ -5785,7 +5840,6 @@ class ChatAgent(BaseAgent):
 
         # Create content accumulator for proper content management
         content_accumulator = StreamContentAccumulator()
-        iteration_count = 0
         while True:
             # Check termination condition
             if self.stop_event and self.stop_event.is_set():
