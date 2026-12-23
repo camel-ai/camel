@@ -849,6 +849,18 @@ class OpenAIModel(BaseModelBackend):
             on_response_completed=_on_response_completed,
         )
 
+    def _apply_chat_completions_defaults(
+        self, request_config: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        r"""Apply GPT-6 Luna Chat Completions defaults to `request_config`."""
+        if (
+            self.model_type == ModelType.GPT_6_LUNA
+            and request_config.get("tools")
+            and request_config.get("reasoning_effort") is None
+        ):
+            request_config["reasoning_effort"] = "none"
+        return request_config
+
     def _request_chat_completion(
         self,
         messages: List[OpenAIMessage],
@@ -856,6 +868,7 @@ class OpenAIModel(BaseModelBackend):
     ) -> Union[ChatCompletion, Stream[ChatCompletionChunk]]:
         request_config = self._prepare_request_config(tools)
         request_config = self._sanitize_config(request_config)
+        request_config = self._apply_chat_completions_defaults(request_config)
 
         return self._call_client(
             self._client.chat.completions.create,
@@ -871,6 +884,7 @@ class OpenAIModel(BaseModelBackend):
     ) -> Union[ChatCompletion, AsyncStream[ChatCompletionChunk]]:
         request_config = self._prepare_request_config(tools)
         request_config = self._sanitize_config(request_config)
+        request_config = self._apply_chat_completions_defaults(request_config)
 
         return await self._acall_client(
             self._async_client.chat.completions.create,
@@ -891,6 +905,7 @@ class OpenAIModel(BaseModelBackend):
         # with structured response
         request_config.pop("stream", None)
         request_config = self._sanitize_config(request_config)
+        request_config = self._apply_chat_completions_defaults(request_config)
 
         return self._call_client(
             self._client.beta.chat.completions.parse,
@@ -911,6 +926,7 @@ class OpenAIModel(BaseModelBackend):
         # with structured response
         request_config.pop("stream", None)
         request_config = self._sanitize_config(request_config)
+        request_config = self._apply_chat_completions_defaults(request_config)
 
         return await self._acall_client(
             self._async_client.beta.chat.completions.parse,
@@ -933,6 +949,7 @@ class OpenAIModel(BaseModelBackend):
         # Remove stream from config as it's handled by the stream method
         request_config.pop("stream", None)
         request_config = self._sanitize_config(request_config)
+        request_config = self._apply_chat_completions_defaults(request_config)
 
         # Use the beta streaming API for structured outputs
         return self._call_client(
@@ -958,6 +975,7 @@ class OpenAIModel(BaseModelBackend):
         request_config.pop("stream", None)
 
         request_config = self._sanitize_config(request_config)
+        request_config = self._apply_chat_completions_defaults(request_config)
 
         # Use the beta streaming API for structured outputs
         return self._call_client(
