@@ -15,7 +15,7 @@
 import logging
 from typing import List
 
-from camel.toolkits.base import BaseToolkit
+from camel.toolkits.base import BaseToolkit, manual_timeout
 from camel.toolkits.function_tool import FunctionTool
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,7 @@ class HumanToolkit(BaseToolkit):
         keep them informed.
     """
 
+    @manual_timeout
     def ask_human_via_console(self, question: str) -> str:
         r"""Use this tool to ask a question to the user when you are stuck,
         need clarification, or require a decision to be made. This is a

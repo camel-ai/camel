@@ -1322,6 +1322,7 @@ class TerminalToolkit(BaseToolkit):
         except Exception as e:
             return f"Error killing process in session '{id}': {e}"
 
+    @manual_timeout
     def shell_ask_user_for_help(self, id: str, prompt: str) -> str:
         r"""This function pauses execution and asks a human for help
         with an interactive session.
@@ -1350,7 +1351,12 @@ class TerminalToolkit(BaseToolkit):
         # Case 1: Session doesn't exist - offer to create one
         if id not in self.shell_sessions:
             try:
-                user_input = input("Your response: ").strip()
+                response_prompt = (
+                    f"Your response (session '{id}'): "
+                    if id
+                    else "Your response: "
+                )
+                user_input = input(response_prompt).strip()
                 if not user_input:
                     return "No user response."
                 else:
@@ -1378,7 +1384,7 @@ class TerminalToolkit(BaseToolkit):
             print("-------------------")
 
             try:
-                user_input = input("Your input: ").strip()
+                user_input = input(f"Your input (session '{id}'): ").strip()
                 if not user_input:
                     return f"User provided no input for session '{id}'."
                 else:
