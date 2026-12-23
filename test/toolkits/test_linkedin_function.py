@@ -113,3 +113,61 @@ def test_get_profile(linkedin_toolkit):
             'id': 'urn:li:person:test-id',
         }
         assert response == expected_report
+
+
+def test_delete_post_waits_past_timeout_and_identifies_post(monkeypatch):
+    import time
+
+    monkeypatch.setattr(
+        LinkedInToolkit, "_get_access_token", lambda self: "fake_token"
+    )
+    toolkit = LinkedInToolkit(timeout=0.05)
+
+    assert getattr(LinkedInToolkit.delete_post, "_manual_timeout", False)
+
+    prompts = []
+    answers = iter(["no", "yes"])
+
+    def slow_input(prompt):
+        prompts.append(prompt)
+        time.sleep(0.15)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", slow_input)
+
+    deleted = []
+    mock_response = MagicMock()
+    mock_response.status_code = HTTPStatus.NO_CONTENT
+
+    def fake_delete(url, **kwargs):
+        assert kwargs.get("timeout") == 0.05
+        deleted.append(url.rsplit("/", 1)[-1])
+        return mock_response
+
+    with patch("requests.delete", side_effect=fake_delete):
+        first = toolkit.delete_post(post_id="P1")
+        second = toolkit.delete_post(post_id="P2")
+
+    assert first == "Execution cancelled by the user."
+    assert second == "Post deleted successfully. Post ID: P2."
+    assert deleted == ["P2"]
+    assert "P1" in prompts[0]
+    assert "P2" in prompts[1]
+
+
+def test_delete_post_http_timeout(monkeypatch):
+    import requests
+
+    monkeypatch.setattr(
+        LinkedInToolkit, "_get_access_token", lambda self: "fake_token"
+    )
+    toolkit = LinkedInToolkit(timeout=0.05)
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+
+    with patch("requests.delete", side_effect=requests.Timeout):
+        result = toolkit.delete_post(post_id="P1")
+
+    assert (
+        result
+        == "Function `delete_post` execution timed out, exceeded 0.05 seconds."
+    )
