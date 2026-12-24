@@ -974,11 +974,15 @@ class FunctionTool:
                 manual schema setting.
         """
         code = getsource(self.func)
-        retries = 0
         if max_retries is None:
             max_retries = 0
+        if max_retries < 0:
+            raise ValueError(
+                f"max_retries must be non-negative, got {max_retries}."
+            )
+        retries = 0
         # Retry loop to handle schema synthesis and validation
-        while retries <= max_retries:
+        while True:
             try:
                 # Generate the docstring and the schema
                 docstring = generate_docstring(
@@ -992,7 +996,7 @@ class FunctionTool:
 
             except Exception as e:
                 retries += 1
-                if retries == max_retries:
+                if retries > max_retries:
                     raise ValueError(
                         f"Failed to synthesize the OpenAI tool Schema after "
                         f"{max_retries} retries. "
@@ -1000,8 +1004,6 @@ class FunctionTool:
                         f"function {self.func.__name__} manually."
                     ) from e
                 logger.warning("Schema validation failed. Retrying...")
-
-        return {}
 
     def synthesize_execution_output(
         self,
