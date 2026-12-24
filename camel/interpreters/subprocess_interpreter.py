@@ -24,6 +24,7 @@ from colorama import Fore
 from camel.interpreters.base import BaseInterpreter
 from camel.interpreters.interpreter_error import InterpreterError
 from camel.logger import get_logger
+from camel.utils.commons import console_lock
 
 logger = get_logger(__name__)
 
@@ -380,14 +381,16 @@ class SubprocessInterpreter(BaseInterpreter):
         self, message: str, prompt: str, declined_message: str
     ) -> None:
         r"""Prompt the user before executing local subprocess work."""
-        logger.info(message)
-        while True:
-            choice = input(prompt).lower().strip()
-            if choice in ["y", "yes", "ye"]:
-                return
-            if choice in ["no", "n", ""]:
-                raise InterpreterError(declined_message)
-            print("Please enter 'y' or 'n'.")
+        with console_lock:
+            logger.info(message)
+            print(message)
+            while True:
+                choice = input(prompt).lower().strip()
+                if choice in ["y", "yes", "ye"]:
+                    return
+                if choice in ["no", "n", ""]:
+                    raise InterpreterError(declined_message)
+                print("Please enter 'y' or 'n'.")
 
     def supported_code_types(self) -> List[str]:
         r"""Provides supported code types by the interpreter."""
