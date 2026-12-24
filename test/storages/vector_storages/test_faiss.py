@@ -243,15 +243,11 @@ def test_faiss_storage_readd_existing_id_then_add_query_delete():
     assert storage._id_to_index == {"a": 0, "b": 1, "c": 2}
     assert storage._index_to_id == {0: "a", 1: "b", 2: "c"}
 
-    b_results = storage.query(
-        VectorDBQuery(query_vector=b.vector, top_k=1)
-    )
+    b_results = storage.query(VectorDBQuery(query_vector=b.vector, top_k=1))
     assert b_results[0].record.id == "b"
     assert b_results[0].similarity == pytest.approx(1.0, abs=1e-5)
 
-    c_results = storage.query(
-        VectorDBQuery(query_vector=c.vector, top_k=1)
-    )
+    c_results = storage.query(VectorDBQuery(query_vector=c.vector, top_k=1))
     assert c_results[0].record.id == "c"
     assert c_results[0].similarity == pytest.approx(1.0, abs=1e-5)
 
@@ -262,22 +258,16 @@ def test_faiss_storage_readd_existing_id_then_add_query_delete():
     assert storage._id_to_index == {"b": 0, "c": 1}
     assert storage._index_to_id == {0: "b", 1: "c"}
 
-    b_results = storage.query(
-        VectorDBQuery(query_vector=b.vector, top_k=1)
-    )
+    b_results = storage.query(VectorDBQuery(query_vector=b.vector, top_k=1))
     assert b_results[0].record.id == "b"
-    c_results = storage.query(
-        VectorDBQuery(query_vector=c.vector, top_k=1)
-    )
+    c_results = storage.query(VectorDBQuery(query_vector=c.vector, top_k=1))
     assert c_results[0].record.id == "c"
 
     storage.delete(ids=["b"])
     assert storage.status().vector_count == 1
     assert storage._id_to_index == {"c": 0}
     assert storage._index_to_id == {0: "c"}
-    c_results = storage.query(
-        VectorDBQuery(query_vector=c.vector, top_k=1)
-    )
+    c_results = storage.query(VectorDBQuery(query_vector=c.vector, top_k=1))
     assert c_results[0].record.id == "c"
 
 
@@ -301,16 +291,12 @@ def test_faiss_storage_add_duplicate_ids_within_batch():
     for record_id, idx in storage._id_to_index.items():
         assert storage._index_to_id[idx] == record_id
 
-    a_results = storage.query(
-        VectorDBQuery(query_vector=a_v2.vector, top_k=1)
-    )
+    a_results = storage.query(VectorDBQuery(query_vector=a_v2.vector, top_k=1))
     assert a_results[0].record.id == "a"
     assert a_results[0].record.payload == {"version": 2}
     assert a_results[0].similarity == pytest.approx(1.0, abs=1e-5)
 
-    b_results = storage.query(
-        VectorDBQuery(query_vector=b.vector, top_k=1)
-    )
+    b_results = storage.query(VectorDBQuery(query_vector=b.vector, top_k=1))
     assert b_results[0].record.id == "b"
     assert b_results[0].similarity == pytest.approx(1.0, abs=1e-5)
 
@@ -348,15 +334,11 @@ def test_faiss_storage_readd_existing_id_persists_across_save_load(tmp_path):
     assert loaded._id_to_index == {"a": 0, "b": 1}
     assert loaded._index_to_id == {0: "a", 1: "b"}
 
-    a_results = loaded.query(
-        VectorDBQuery(query_vector=a_v2.vector, top_k=1)
-    )
+    a_results = loaded.query(VectorDBQuery(query_vector=a_v2.vector, top_k=1))
     assert a_results[0].record.id == "a"
     assert a_results[0].record.payload == {"version": 2}
     assert a_results[0].similarity == pytest.approx(1.0, abs=1e-5)
 
-    b_results = loaded.query(
-        VectorDBQuery(query_vector=b.vector, top_k=1)
-    )
+    b_results = loaded.query(VectorDBQuery(query_vector=b.vector, top_k=1))
     assert b_results[0].record.id == "b"
     assert b_results[0].similarity == pytest.approx(1.0, abs=1e-5)
