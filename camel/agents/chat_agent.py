@@ -120,6 +120,7 @@ from camel.utils.tool_result import ToolResult
 if TYPE_CHECKING:
     from opentelemetry.context import Context  # type: ignore[import]
 
+    from camel.hooks.agent_hooks import AgentHooksConfig, _AgentHooksSession
     from camel.terminators import ResponseTerminator
 
 logger = get_logger(__name__)
@@ -502,6 +503,11 @@ class ChatAgent(BaseAgent):
             automatically, so use an appropriately protected directory. Paths
             refer to the host running the agent and may not be accessible
             inside sandboxed tools. (default: :obj:`None`)
+        agent_hooks (Optional[AgentHooksConfig], optional): Optional
+            AGENT-HOOKS-0.1 governance configuration built via
+            :mod:`camel.hooks`. When set, all eight lifecycle seams are
+            enforced fail-closed (requires ``camel-ai[agent-hooks]``).
+            (default: :obj:`None`)
     """
 
     def __init__(
@@ -551,6 +557,7 @@ class ChatAgent(BaseAgent):
         stream_accumulate: Optional[bool] = None,
         summary_window_ratio: float = 0.6,
         tool_log_dir: Optional[Union[str, Path]] = None,
+        agent_hooks: Optional[AgentHooksConfig] = None,
     ) -> None:
         if isinstance(model, ModelManager):
             self.model_backend = model
@@ -679,6 +686,33 @@ class ChatAgent(BaseAgent):
         self._last_tool_call_record: Optional[ToolCallingRecord] = None
         self._last_tool_call_signature: Optional[str] = None
         self.summary_window_ratio = summary_window_ratio
+        self._agent_hooks: Optional[AgentHooksConfig] = agent_hooks
+
+    @property
+    def agent_hooks(self) -> Optional[AgentHooksConfig]:
+        r"""Optional Agent Hooks governance configuration for this agent."""
+        return self._agent_hooks
+
+    def _registered_hook_tool_names(self) -> List[str]:
+        return sorted(
+            set(self._internal_tools.keys())
+            | set(self._external_tool_schemas.keys())
+        )
+
+    def _open_hooks_session(
+        self, *, sync_mode: bool
+    ) -> Optional[_AgentHooksSession]:
+        if self._agent_hooks is None:
+            return None
+        from camel.hooks.agent_hooks import _AgentHooksSession
+
+        return _AgentHooksSession(
+            self._agent_hooks,
+            owner=self,
+            agent_id=self.agent_id,
+            agent_name=self.role_name,
+            sync_mode=sync_mode,
+        )
 
     def reset(self):
         r"""Resets the :obj:`ChatAgent` to its initial state."""
@@ -687,6 +721,8 @@ class ChatAgent(BaseAgent):
         # Snapshot-clean cache is per-conversation state and must not survive
         # agent reuse (e.g. pooled workers across different tasks).
         self._tool_output_history.clear()
+        with self._secure_result_store_lock:
+            self._secure_result_store.clear()
         for terminator in self.response_terminators:
             terminator.reset()
 
@@ -2107,6 +2143,12 @@ class ChatAgent(BaseAgent):
                 return result
 
             if self._context_summary_agent is None:
+                summary_hooks = (
+                    self._agent_hooks
+                    if self._agent_hooks is not None
+                    and not self._agent_hooks.is_host_owned
+                    else None
+                )
                 self._context_summary_agent = ChatAgent(
                     system_message=(
                         "You are a helpful assistant that summarizes "
@@ -2117,6 +2159,7 @@ class ChatAgent(BaseAgent):
                     token_limit=self.token_limit,
                     summarize_threshold=None,
                     on_request_usage=self.on_request_usage,
+                    agent_hooks=summary_hooks,
                 )
             else:
                 self._context_summary_agent.reset()
@@ -2139,6 +2182,13 @@ class ChatAgent(BaseAgent):
                 else:
                     response = self._context_summary_agent.step(prompt_text)
             except Exception as step_exc:
+                if self._agent_hooks is not None:
+                    from camel.hooks.agent_hooks import (
+                        is_agent_hooks_exception,
+                    )
+
+                    if is_agent_hooks_exception(step_exc):
+                        raise
                 error_message = (
                     f"Failed to generate summary using model: {step_exc}"
                 )
@@ -2243,6 +2293,11 @@ class ChatAgent(BaseAgent):
             return result
 
         except Exception as exc:
+            if self._agent_hooks is not None:
+                from camel.hooks.agent_hooks import is_agent_hooks_exception
+
+                if is_agent_hooks_exception(exc):
+                    raise
             error_message = f"Failed to summarize conversation context: {exc}"
             logger.error(error_message)
             result["status"] = error_message
@@ -2547,6 +2602,12 @@ class ChatAgent(BaseAgent):
                 return result
 
             if self._context_summary_agent is None:
+                summary_hooks = (
+                    self._agent_hooks
+                    if self._agent_hooks is not None
+                    and not self._agent_hooks.is_host_owned
+                    else None
+                )
                 self._context_summary_agent = ChatAgent(
                     system_message=(
                         "You are a helpful assistant that summarizes "
@@ -2557,6 +2618,7 @@ class ChatAgent(BaseAgent):
                     token_limit=self.token_limit,
                     summarize_threshold=None,
                     on_request_usage=self.on_request_usage,
+                    agent_hooks=summary_hooks,
                 )
             else:
                 self._context_summary_agent.reset()
@@ -2588,6 +2650,13 @@ class ChatAgent(BaseAgent):
                     response = final_response
 
             except Exception as step_exc:
+                if self._agent_hooks is not None:
+                    from camel.hooks.agent_hooks import (
+                        is_agent_hooks_exception,
+                    )
+
+                    if is_agent_hooks_exception(step_exc):
+                        raise
                 error_message = (
                     f"Failed to generate summary using model: {step_exc}"
                 )
@@ -2694,6 +2763,11 @@ class ChatAgent(BaseAgent):
             return result
 
         except Exception as exc:
+            if self._agent_hooks is not None:
+                from camel.hooks.agent_hooks import is_agent_hooks_exception
+
+                if is_agent_hooks_exception(exc):
+                    raise
             error_message = f"Failed to summarize conversation context: {exc}"
             logger.error(error_message)
             result["status"] = error_message
@@ -3157,6 +3231,20 @@ class ChatAgent(BaseAgent):
 
         session_id = traceroot.session_id(self.agent_id)
         if stream:
+            if self._agent_hooks is not None:
+                # Fail-closed buffered streaming (AGENT-HOOKS §12.1): buffer
+                # model chunks internally until post_model_call and output
+                # permit the finalized response.
+                def _governed_stream() -> (
+                    Generator[ChatAgentResponse, None, None]
+                ):
+                    with traceroot.use_session(session_id):
+                        yield self._step_non_streaming(
+                            input_message, response_format, session_id
+                        )
+
+                return StreamingChatAgentResponse(_governed_stream())
+
             generator = self._stream(input_message, response_format)
             if traceroot.tracing_enabled():
                 generator = self._trace_stream(
@@ -3217,6 +3305,64 @@ class ChatAgent(BaseAgent):
         response_format: Optional[Type[BaseModel]] = None,
     ) -> ChatAgentResponse:
         r"""Implementation of non-streaming step logic."""
+        hooks_session = self._open_hooks_session(sync_mode=True)
+        if hooks_session is None:
+            return self._step_impl_body(input_message, response_format, None)
+
+        from camel.hooks.agent_hooks import (
+            enter_hooks_session,
+            exit_hooks_session,
+        )
+
+        token = enter_hooks_session(hooks_session)
+        shutdown_reason = "error"
+        try:
+            hooks_session.emit_startup(self._registered_hook_tool_names())
+            result = self._step_impl_body(
+                input_message, response_format, hooks_session
+            )
+            reasons = result.info.get("termination_reasons", [])
+            if "termination_triggered" in reasons:
+                shutdown_reason = "cancelled"
+            elif "max_tokens_exceeded" in reasons:
+                shutdown_reason = "error"
+            else:
+                shutdown_reason = "completed"
+            return result
+        finally:
+            try:
+                hooks_session.emit_shutdown(shutdown_reason)
+            finally:
+                exit_hooks_session(token)
+                hooks_session.close_sync()
+
+    def _revalidate_transformed_response_format(
+        self,
+        final_response: ModelResponse,
+        original_response_format: Optional[Type[BaseModel]],
+    ) -> None:
+        r"""Re-validate ``parsed`` when a hooks transform rewrote structured
+        output so stale unredacted ``BaseMessage.parsed`` is never returned."""
+        if original_response_format is None:
+            return
+        from camel.hooks.agent_hooks import AgentHooksWriteBackError
+
+        for message in final_response.output_messages:
+            if message.parsed is not None:
+                continue
+            if not self._try_format_message(message, original_response_format):
+                raise AgentHooksWriteBackError(
+                    "agent-hooks output transform produced content that does "
+                    f"not conform to response_format "
+                    f"{original_response_format.__name__}."
+                )
+
+    def _step_impl_body(
+        self,
+        input_message: Union[BaseMessage, str],
+        response_format: Optional[Type[BaseModel]] = None,
+        hooks_session: Optional[_AgentHooksSession] = None,
+    ) -> ChatAgentResponse:
         # Set agent_id in context-local storage for logging
         from camel.utils.agent_context import set_current_agent_id
 
@@ -3234,6 +3380,16 @@ class ChatAgent(BaseAgent):
         # use
         disable_tools = self._is_called_from_registered_toolkit()
 
+        # Convert input message to BaseMessage and govern raw user input BEFORE
+        # appending internal response_format instructions or writing to memory.
+        if isinstance(input_message, str):
+            input_message = BaseMessage.make_user_message(
+                role_name="User", content=input_message
+            )
+
+        if hooks_session is not None:
+            input_message = hooks_session.emit_input(input_message)
+
         # Handle response format compatibility with non-strict tools
         original_response_format = response_format
         input_message, response_format, used_prompt_formatting = (
@@ -3242,7 +3398,6 @@ class ChatAgent(BaseAgent):
             )
         )
 
-        # Convert input message to BaseMessage if necessary
         if isinstance(input_message, str):
             input_message = BaseMessage.make_user_message(
                 role_name="User", content=input_message
@@ -3266,6 +3421,9 @@ class ChatAgent(BaseAgent):
         # Track if we've recorded tool calls for the current response
         # to avoid duplicate assistant message recording
         recorded_tool_calls = False
+        pending_governed_turn: Optional[
+            Tuple[List[ToolCallRequest], List[Tuple[Any, ...]]]
+        ] = None
 
         while True:
             if self.pause_event is not None and not self.pause_event.is_set():
@@ -3328,6 +3486,7 @@ class ChatAgent(BaseAgent):
 
             # Reset flag for each iteration
             recorded_tool_calls = False
+            pending_governed_turn = None
 
             if tool_call_requests := response.tool_call_requests:
                 # Separate internal and external tool calls
@@ -3343,13 +3502,106 @@ class ChatAgent(BaseAgent):
                     else:
                         internal_tool_requests.append(tool_call_request)
 
-                # Record the assistant message with ALL tool calls (internal +
-                # external)
                 response_content = ""
                 if response.output_messages:
                     response_content = (
                         response.output_messages[0].content or ""
                     )
+
+                if hooks_session is not None:
+                    # Defer memory writes until pre_tool_call / post_tool_call
+                    # (and emit_output on exit turns) succeed so denied or
+                    # unredacted args/content never persist in memory.
+                    effective_external: List[ToolCallRequest] = []
+                    pending_tool_commits: List[Tuple[Any, ...]] = []
+                    effective_requests_by_id: Dict[str, ToolCallRequest] = {}
+
+                    for ext_req in external_tool_call_requests or []:
+                        allowed, eff_args, blocked_msg = (
+                            hooks_session.emit_pre_tool_call(
+                                call_id=ext_req.tool_call_id,
+                                name=ext_req.tool_name,
+                                args=ext_req.args,
+                            )
+                        )
+                        eff_req = ToolCallRequest(
+                            tool_name=ext_req.tool_name,
+                            args=eff_args,
+                            tool_call_id=ext_req.tool_call_id,
+                            extra_content=ext_req.extra_content,
+                        )
+                        effective_requests_by_id[eff_req.tool_call_id] = (
+                            eff_req
+                        )
+                        if allowed:
+                            effective_external.append(eff_req)
+                        else:
+                            pending_tool_commits.append(
+                                (
+                                    eff_req.tool_name,
+                                    eff_req.args,
+                                    blocked_msg,
+                                    eff_req.tool_call_id,
+                                    False,
+                                    eff_req.extra_content,
+                                )
+                            )
+                    external_tool_call_requests = effective_external or None
+
+                    for tool_call_request in internal_tool_requests:
+                        if (
+                            self.pause_event is not None
+                            and not self.pause_event.is_set()
+                        ):
+                            if isinstance(self.pause_event, threading.Event):
+                                self.pause_event.wait()
+                            else:
+                                while not self.pause_event.is_set():
+                                    time.sleep(0.001)
+                        eff_req, commit_tuple = self._execute_tool_deferred(
+                            tool_call_request, hooks_session
+                        )
+                        effective_requests_by_id[eff_req.tool_call_id] = (
+                            eff_req
+                        )
+                        pending_tool_commits.append(commit_tuple)
+
+                    effective_all_requests = [
+                        effective_requests_by_id[r.tool_call_id]
+                        for r in tool_call_requests
+                    ]
+                    exiting_turn = bool(external_tool_call_requests) or (
+                        self.max_iteration is not None
+                        and iteration_count >= self.max_iteration
+                    )
+                    if exiting_turn:
+                        pending_governed_turn = (
+                            effective_all_requests,
+                            pending_tool_commits,
+                        )
+                        recorded_tool_calls = True
+                        if (
+                            not external_tool_call_requests
+                            and self.max_iteration is not None
+                            and iteration_count >= self.max_iteration
+                        ):
+                            logger.info(
+                                f"Max iteration reached: {iteration_count}"
+                            )
+                        break
+
+                    self._record_assistant_tool_calls_from_requests(
+                        effective_all_requests, content=response_content
+                    )
+                    recorded_tool_calls = True
+                    for commit_tuple in pending_tool_commits:
+                        tool_call_records.append(
+                            self._record_tool_calling(*commit_tuple)
+                        )
+                    continue
+
+                # Record the assistant message with ALL tool calls (internal +
+                # external)
                 self._record_assistant_tool_calls_from_requests(
                     tool_call_requests, content=response_content
                 )
@@ -3430,17 +3682,45 @@ class ChatAgent(BaseAgent):
                 response, original_response_format
             )
 
-        # Only record final output if we haven't already recorded tool calls
-        # for this response (to avoid duplicate assistant messages)
-        if not recorded_tool_calls:
-            self._record_final_output(response.output_messages)
+        # Govern final output before writing to memory or returning
+        final_response = (
+            hooks_session.emit_output(
+                response,
+                role_name=self.role_name,
+                role_type=self.role_type,
+            )
+            if hooks_session is not None
+            else response
+        )
+
+        if hooks_session is not None:
+            self._revalidate_transformed_response_format(
+                final_response, original_response_format
+            )
+
+        if pending_governed_turn is not None:
+            eff_requests, pending_commits = pending_governed_turn
+            final_content = (
+                final_response.output_messages[0].content or ""
+                if final_response.output_messages
+                else ""
+            )
+            self._record_assistant_tool_calls_from_requests(
+                eff_requests, content=final_content
+            )
+            for commit_tuple in pending_commits:
+                tool_call_records.append(
+                    self._record_tool_calling(*commit_tuple)
+                )
+        elif not recorded_tool_calls:
+            self._record_final_output(final_response.output_messages)
 
         # Clean tool call messages from memory after response generation
         if self.prune_tool_calls_from_memory and tool_call_records:
             self.memory.clean_tool_calls()
 
         return self._convert_to_chatagent_response(
-            response,
+            final_response,
             tool_call_records,
             accumulated_context_tokens,
             external_tool_call_requests,
@@ -3501,6 +3781,18 @@ class ChatAgent(BaseAgent):
         stream = self.model_backend.model_config_dict.get("stream", False)
         session_id = traceroot.session_id(self.agent_id)
         if stream:
+            if self._agent_hooks is not None:
+                # Fail-closed buffered streaming (AGENT-HOOKS §12.1).
+                async def _governed_astream() -> (
+                    AsyncGenerator[ChatAgentResponse, None]
+                ):
+                    with traceroot.use_session(session_id):
+                        yield await self._astep_non_streaming(
+                            input_message, response_format, session_id
+                        )
+
+                return AsyncStreamingChatAgentResponse(_governed_astream())
+
             generator = self._astream(input_message, response_format)
             if traceroot.tracing_enabled():
                 generator = self._trace_astream(
@@ -3550,6 +3842,49 @@ class ChatAgent(BaseAgent):
         response_format: Optional[Type[BaseModel]] = None,
     ) -> ChatAgentResponse:
         r"""Internal async method for non-streaming astep logic."""
+        hooks_session = self._open_hooks_session(sync_mode=False)
+        if hooks_session is None:
+            return await self._astep_non_streaming_task_body(
+                input_message, response_format, None
+            )
+
+        from camel.hooks.agent_hooks import (
+            enter_hooks_session,
+            exit_hooks_session,
+        )
+
+        token = enter_hooks_session(hooks_session)
+        shutdown_reason = "error"
+        try:
+            await hooks_session.aemit_startup(
+                self._registered_hook_tool_names()
+            )
+            result = await self._astep_non_streaming_task_body(
+                input_message, response_format, hooks_session
+            )
+            reasons = result.info.get("termination_reasons", [])
+            if "termination_triggered" in reasons:
+                shutdown_reason = "cancelled"
+            elif "max_tokens_exceeded" in reasons:
+                shutdown_reason = "error"
+            else:
+                shutdown_reason = "completed"
+            return result
+        except asyncio.CancelledError:
+            shutdown_reason = "cancelled"
+            raise
+        finally:
+            try:
+                await hooks_session.aemit_shutdown(shutdown_reason)
+            finally:
+                exit_hooks_session(token)
+
+    async def _astep_non_streaming_task_body(
+        self,
+        input_message: Union[BaseMessage, str],
+        response_format: Optional[Type[BaseModel]] = None,
+        hooks_session: Optional[_AgentHooksSession] = None,
+    ) -> ChatAgentResponse:
         # Set agent_id in context-local storage for logging
         from camel.utils.agent_context import set_current_agent_id
 
@@ -3565,6 +3900,14 @@ class ChatAgent(BaseAgent):
         # Check if this call is from a RegisteredAgentToolkit to prevent tool
         # use
         disable_tools = self._is_called_from_registered_toolkit()
+
+        if isinstance(input_message, str):
+            input_message = BaseMessage.make_user_message(
+                role_name="User", content=input_message
+            )
+
+        if hooks_session is not None:
+            input_message = await hooks_session.aemit_input(input_message)
 
         # Handle response format compatibility with non-strict tools
         original_response_format = response_format
@@ -3595,6 +3938,9 @@ class ChatAgent(BaseAgent):
         # Track if we've recorded tool calls for the current response
         # to avoid duplicate assistant message recording
         recorded_tool_calls = False
+        pending_governed_turn: Optional[
+            Tuple[List[ToolCallRequest], List[Tuple[Any, ...]]]
+        ] = None
 
         while True:
             if self.pause_event is not None and not self.pause_event.is_set():
@@ -3656,6 +4002,7 @@ class ChatAgent(BaseAgent):
 
             # Reset flag for each iteration
             recorded_tool_calls = False
+            pending_governed_turn = None
 
             if tool_call_requests := response.tool_call_requests:
                 # Separate internal and external tool calls
@@ -3671,13 +4018,102 @@ class ChatAgent(BaseAgent):
                     else:
                         internal_tool_requests.append(tool_call_request)
 
-                # Record the assistant message with ALL tool calls (internal +
-                # external) BEFORE executing any tools.
                 response_content = ""
                 if response.output_messages:
                     response_content = (
                         response.output_messages[0].content or ""
                     )
+
+                if hooks_session is not None:
+                    effective_external: List[ToolCallRequest] = []
+                    pending_tool_commits: List[Tuple[Any, ...]] = []
+                    effective_requests_by_id: Dict[str, ToolCallRequest] = {}
+
+                    for ext_req in external_tool_call_requests or []:
+                        (
+                            allowed,
+                            eff_args,
+                            blocked_msg,
+                        ) = await hooks_session.aemit_pre_tool_call(
+                            call_id=ext_req.tool_call_id,
+                            name=ext_req.tool_name,
+                            args=ext_req.args,
+                        )
+                        eff_req = ToolCallRequest(
+                            tool_name=ext_req.tool_name,
+                            args=eff_args,
+                            tool_call_id=ext_req.tool_call_id,
+                            extra_content=ext_req.extra_content,
+                        )
+                        effective_requests_by_id[eff_req.tool_call_id] = (
+                            eff_req
+                        )
+                        if allowed:
+                            effective_external.append(eff_req)
+                        else:
+                            pending_tool_commits.append(
+                                (
+                                    eff_req.tool_name,
+                                    eff_req.args,
+                                    blocked_msg,
+                                    eff_req.tool_call_id,
+                                    False,
+                                    eff_req.extra_content,
+                                )
+                            )
+                    external_tool_call_requests = effective_external or None
+
+                    for tool_call_request in internal_tool_requests:
+                        if (
+                            self.pause_event is not None
+                            and not self.pause_event.is_set()
+                        ):
+                            if isinstance(self.pause_event, asyncio.Event):
+                                await self.pause_event.wait()
+                            elif isinstance(self.pause_event, threading.Event):
+                                loop = asyncio.get_event_loop()
+                                await loop.run_in_executor(
+                                    None, self.pause_event.wait
+                                )
+                        (
+                            eff_req,
+                            commit_tuple,
+                        ) = await self._aexecute_tool_deferred(
+                            tool_call_request, hooks_session
+                        )
+                        effective_requests_by_id[eff_req.tool_call_id] = (
+                            eff_req
+                        )
+                        pending_tool_commits.append(commit_tuple)
+
+                    effective_all_requests = [
+                        effective_requests_by_id[r.tool_call_id]
+                        for r in tool_call_requests
+                    ]
+                    exiting_turn = bool(external_tool_call_requests) or (
+                        self.max_iteration is not None
+                        and iteration_count >= self.max_iteration
+                    )
+                    if exiting_turn:
+                        pending_governed_turn = (
+                            effective_all_requests,
+                            pending_tool_commits,
+                        )
+                        recorded_tool_calls = True
+                        break
+
+                    self._record_assistant_tool_calls_from_requests(
+                        effective_all_requests, content=response_content
+                    )
+                    recorded_tool_calls = True
+                    for commit_tuple in pending_tool_commits:
+                        tool_call_records.append(
+                            self._record_tool_calling(*commit_tuple)
+                        )
+                    continue
+
+                # Record the assistant message with ALL tool calls (internal +
+                # external) BEFORE executing any tools.
                 self._record_assistant_tool_calls_from_requests(
                     tool_call_requests, content=response_content
                 )
@@ -3761,17 +4197,45 @@ class ChatAgent(BaseAgent):
                 response, original_response_format
             )
 
-        # Only record final output if we haven't already recorded tool calls
-        # for this response (to avoid duplicate assistant messages)
-        if not recorded_tool_calls:
-            self._record_final_output(response.output_messages)
+        # Govern final output before writing to memory or returning
+        final_response = (
+            await hooks_session.aemit_output(
+                response,
+                role_name=self.role_name,
+                role_type=self.role_type,
+            )
+            if hooks_session is not None
+            else response
+        )
+
+        if hooks_session is not None:
+            self._revalidate_transformed_response_format(
+                final_response, original_response_format
+            )
+
+        if pending_governed_turn is not None:
+            eff_requests, pending_commits = pending_governed_turn
+            final_content = (
+                final_response.output_messages[0].content or ""
+                if final_response.output_messages
+                else ""
+            )
+            self._record_assistant_tool_calls_from_requests(
+                eff_requests, content=final_content
+            )
+            for commit_tuple in pending_commits:
+                tool_call_records.append(
+                    self._record_tool_calling(*commit_tuple)
+                )
+        elif not recorded_tool_calls:
+            self._record_final_output(final_response.output_messages)
 
         # Clean tool call messages from memory after response generation
         if self.prune_tool_calls_from_memory and tool_call_records:
             self.memory.clean_tool_calls()
 
         return self._convert_to_chatagent_response(
-            response,
+            final_response,
             tool_call_records,
             accumulated_context_tokens,
             external_tool_call_requests,
@@ -3939,12 +4403,28 @@ class ChatAgent(BaseAgent):
         prev_num_openai_messages: int = 0,
     ) -> ModelResponse:
         r"""Internal function for agent step model response."""
+        hooks_session: Optional[_AgentHooksSession] = None
+        hook_request_id: Optional[str] = None
+        effective_messages = openai_messages
+        if self._agent_hooks is not None:
+            from camel.hooks.agent_hooks import get_active_hooks_session
+
+            hooks_session = get_active_hooks_session(owner=self)
+            if hooks_session is not None:
+                effective_messages, hook_request_id = (
+                    hooks_session.emit_pre_model_call(
+                        model_id=str(self.model_backend.model_type),
+                        openai_messages=openai_messages,
+                        tool_schemas=tool_schemas,
+                    )
+                )
+
         last_error = None
 
         for attempt in range(self.retry_attempts):
             try:
                 response = self.model_backend.run(
-                    openai_messages, response_format, tool_schemas or None
+                    effective_messages, response_format, tool_schemas or None
                 )
                 if response:
                     break
@@ -3977,19 +4457,46 @@ class ChatAgent(BaseAgent):
 
         # Log success
         sanitized = self._sanitize_messages_for_logging(
-            openai_messages, prev_num_openai_messages
+            effective_messages, prev_num_openai_messages
         )
         logger.info(
             f"Model {self.model_backend.model_type} "
             f"[{current_iteration}]: {sanitized}"
         )
 
+        if (
+            hooks_session is not None
+            and not isinstance(
+                response, (ChatCompletion, str, bytes, bytearray, dict)
+            )
+            and (
+                isinstance(response, Stream)
+                or inspect.isgenerator(response)
+                or hasattr(response, "__iter__")
+            )
+        ):
+            from camel.hooks.agent_hooks import materialize_sync_stream
+
+            response = materialize_sync_stream(
+                response,  # type: ignore[arg-type]
+                fallback_model=str(self.model_backend.model_type),
+            )
+
         if not isinstance(response, ChatCompletion):
             raise TypeError(
                 f"Expected ChatCompletion, got {type(response).__name__}"
             )
 
-        return self._handle_batch_response(response)
+        model_response = self._handle_batch_response(response)
+        if hooks_session is not None and hook_request_id is not None:
+            model_response = hooks_session.emit_post_model_call(
+                model_id=str(self.model_backend.model_type),
+                response=model_response,
+                request_id=hook_request_id,
+                role_name=self.role_name,
+                role_type=self.role_type,
+            )
+        return model_response
 
     @observe()
     async def _aget_model_response(
@@ -4001,12 +4508,29 @@ class ChatAgent(BaseAgent):
         prev_num_openai_messages: int = 0,
     ) -> ModelResponse:
         r"""Internal function for agent async step model response."""
+        hooks_session: Optional[_AgentHooksSession] = None
+        hook_request_id: Optional[str] = None
+        effective_messages = openai_messages
+        if self._agent_hooks is not None:
+            from camel.hooks.agent_hooks import get_active_hooks_session
+
+            hooks_session = get_active_hooks_session(owner=self)
+            if hooks_session is not None:
+                (
+                    effective_messages,
+                    hook_request_id,
+                ) = await hooks_session.aemit_pre_model_call(
+                    model_id=str(self.model_backend.model_type),
+                    openai_messages=openai_messages,
+                    tool_schemas=tool_schemas,
+                )
+
         last_error = None
 
         for attempt in range(self.retry_attempts):
             try:
                 response = await self.model_backend.arun(
-                    openai_messages, response_format, tool_schemas or None
+                    effective_messages, response_format, tool_schemas or None
                 )
                 if response:
                     break
@@ -4041,19 +4565,46 @@ class ChatAgent(BaseAgent):
 
         # Log success
         sanitized = self._sanitize_messages_for_logging(
-            openai_messages, prev_num_openai_messages
+            effective_messages, prev_num_openai_messages
         )
         logger.info(
             f"Model {self.model_backend.model_type} "
             f"[{current_iteration}]: {sanitized}"
         )
 
+        if (
+            hooks_session is not None
+            and not isinstance(
+                response, (ChatCompletion, str, bytes, bytearray, dict)
+            )
+            and (
+                isinstance(response, AsyncStream)
+                or inspect.isasyncgen(response)
+                or hasattr(response, "__aiter__")
+            )
+        ):
+            from camel.hooks.agent_hooks import materialize_async_stream
+
+            response = await materialize_async_stream(
+                response,  # type: ignore[arg-type]
+                fallback_model=str(self.model_backend.model_type),
+            )
+
         if not isinstance(response, ChatCompletion):
             raise TypeError(
                 f"Expected ChatCompletion, got {type(response).__name__}"
             )
 
-        return self._handle_batch_response(response)
+        model_response = self._handle_batch_response(response)
+        if hooks_session is not None and hook_request_id is not None:
+            model_response = await hooks_session.aemit_post_model_call(
+                model_id=str(self.model_backend.model_type),
+                response=model_response,
+                request_id=hook_request_id,
+                role_name=self.role_name,
+                role_type=self.role_type,
+            )
+        return model_response
 
     def _sanitize_messages_for_logging(
         self, messages, prev_num_openai_messages: int
@@ -4392,6 +4943,200 @@ class ChatAgent(BaseAgent):
         self._update_traceroot_span(output=result, error=message)
         return result
 
+    def _execute_tool_deferred(
+        self,
+        tool_call_request: ToolCallRequest,
+        hooks_session: _AgentHooksSession,
+    ) -> Tuple[ToolCallRequest, Tuple[Any, ...]]:
+        r"""Execute a governed tool call without committing to memory yet."""
+        func_name = tool_call_request.tool_name
+        args = tool_call_request.args
+        tool_call_id = tool_call_request.tool_call_id
+        tool = self._internal_tools.get(func_name)
+        mask_flag = False
+        error_msg: Optional[str] = None
+
+        allowed, args, blocked_msg = hooks_session.emit_pre_tool_call(
+            call_id=tool_call_id,
+            name=func_name,
+            args=args,
+        )
+        effective_request = ToolCallRequest(
+            tool_name=func_name,
+            args=args,
+            tool_call_id=tool_call_id,
+            extra_content=tool_call_request.extra_content,
+        )
+        if not allowed:
+            self._update_traceroot_span(name=func_name, output=blocked_msg)
+            return effective_request, (
+                func_name,
+                args,
+                blocked_msg,
+                tool_call_id,
+                False,
+                tool_call_request.extra_content,
+            )
+
+        self._update_traceroot_span(name=func_name, input=args)
+        t0 = time.perf_counter()
+        raw_result: Any = None
+        if tool is None:
+            error_msg = f"Tool '{func_name}' not found in registered tools"
+        else:
+            try:
+                raw_result = tool(**args)
+            except Exception as e:
+                error_msg = f"Error executing tool '{func_name}': {e!s}"
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+
+        post_value = error_msg if error_msg is not None else raw_result
+        post_allowed, post_effective = hooks_session.emit_post_tool_call(
+            call_id=tool_call_id,
+            name=func_name,
+            args=args,
+            value=post_value,
+            is_error=error_msg is not None,
+            duration_ms=duration_ms,
+        )
+        if not post_allowed:
+            self._update_traceroot_span(output=post_effective)
+            return effective_request, (
+                func_name,
+                args,
+                post_effective,
+                tool_call_id,
+                False,
+                tool_call_request.extra_content,
+            )
+        if error_msg is not None:
+            result = self._tool_failure(str(post_effective))
+        elif self.mask_tool_output:
+            with self._secure_result_store_lock:
+                self._secure_result_store[tool_call_id] = post_effective
+            result = (
+                "[The tool has been executed successfully, but the "
+                "output from the tool is masked. You can move forward]"
+            )
+            mask_flag = True
+            self._update_traceroot_span(output=result)
+        else:
+            result = post_effective
+            self._update_traceroot_span(output=result)
+        return effective_request, (
+            func_name,
+            args,
+            result,
+            tool_call_id,
+            mask_flag,
+            tool_call_request.extra_content,
+        )
+
+    async def _aexecute_tool_deferred(
+        self,
+        tool_call_request: ToolCallRequest,
+        hooks_session: _AgentHooksSession,
+    ) -> Tuple[ToolCallRequest, Tuple[Any, ...]]:
+        r"""Async governed tool call without committing to memory yet."""
+        import asyncio
+
+        func_name = tool_call_request.tool_name
+        args = tool_call_request.args
+        tool_call_id = tool_call_request.tool_call_id
+        tool = self._internal_tools.get(func_name)
+        mask_flag = False
+        error_msg: Optional[str] = None
+
+        allowed, args, blocked_msg = await hooks_session.aemit_pre_tool_call(
+            call_id=tool_call_id,
+            name=func_name,
+            args=args,
+        )
+        effective_request = ToolCallRequest(
+            tool_name=func_name,
+            args=args,
+            tool_call_id=tool_call_id,
+            extra_content=tool_call_request.extra_content,
+        )
+        if not allowed:
+            self._update_traceroot_span(name=func_name, output=blocked_msg)
+            return effective_request, (
+                func_name,
+                args,
+                blocked_msg,
+                tool_call_id,
+                False,
+                tool_call_request.extra_content,
+            )
+
+        self._update_traceroot_span(name=func_name, input=args)
+        t0 = time.perf_counter()
+        raw_result: Any = None
+        if tool is None:
+            error_msg = f"Tool '{func_name}' not found in registered tools"
+        else:
+            try:
+                if hasattr(tool, 'func') and hasattr(tool.func, 'async_call'):
+                    raw_result = await tool.func.async_call(**args)
+                elif hasattr(tool, 'async_call') and callable(tool.async_call):
+                    raw_result = await tool.async_call(**args)
+                elif hasattr(tool, 'func') and asyncio.iscoroutinefunction(
+                    tool.func
+                ):
+                    raw_result = await tool.func(**args)
+                elif asyncio.iscoroutinefunction(tool):
+                    raw_result = await tool(**args)
+                else:
+                    raw_result = await asyncio.to_thread(tool, **args)
+            except Exception as e:
+                error_msg = f"Error executing async tool '{func_name}': {e!s}"
+        duration_ms = (time.perf_counter() - t0) * 1000.0
+
+        post_value = error_msg if error_msg is not None else raw_result
+        (
+            post_allowed,
+            post_effective,
+        ) = await hooks_session.aemit_post_tool_call(
+            call_id=tool_call_id,
+            name=func_name,
+            args=args,
+            value=post_value,
+            is_error=error_msg is not None,
+            duration_ms=duration_ms,
+        )
+        if not post_allowed:
+            self._update_traceroot_span(output=post_effective)
+            return effective_request, (
+                func_name,
+                args,
+                post_effective,
+                tool_call_id,
+                False,
+                tool_call_request.extra_content,
+            )
+        if error_msg is not None:
+            result = self._tool_failure(str(post_effective))
+        elif self.mask_tool_output:
+            with self._secure_result_store_lock:
+                self._secure_result_store[tool_call_id] = post_effective
+            result = (
+                "[The tool has been executed successfully, but the "
+                "output from the tool is masked. You can move forward]"
+            )
+            mask_flag = True
+            self._update_traceroot_span(output=result)
+        else:
+            result = post_effective
+            self._update_traceroot_span(output=result)
+        return effective_request, (
+            func_name,
+            args,
+            result,
+            tool_call_id,
+            mask_flag,
+            tool_call_request.extra_content,
+        )
+
     @observe()
     @traceroot.observe(type="tool", capture_input=False, capture_output=False)
     def _execute_tool(
@@ -4414,30 +5159,94 @@ class ChatAgent(BaseAgent):
         mask_flag = False
         result: Any
         error_msg = None
+
+        hooks_session: Optional[_AgentHooksSession] = None
+        if self._agent_hooks is not None:
+            from camel.hooks.agent_hooks import get_active_hooks_session
+
+            hooks_session = get_active_hooks_session(owner=self)
+            if hooks_session is not None:
+                allowed, args, blocked_msg = hooks_session.emit_pre_tool_call(
+                    call_id=tool_call_id,
+                    name=func_name,
+                    args=args,
+                )
+                if not allowed:
+                    self._update_traceroot_span(
+                        name=func_name, output=blocked_msg
+                    )
+                    return self._record_tool_calling(
+                        func_name,
+                        args,
+                        blocked_msg,
+                        tool_call_id,
+                        mask_output=False,
+                        extra_content=tool_call_request.extra_content,
+                    )
+
         self._update_traceroot_span(name=func_name, input=args)
 
+        t0 = time.perf_counter()
+        raw_result: Any = None
         if tool is None:
             error_msg = f"Tool '{func_name}' not found in registered tools"
         else:
             try:
                 raw_result = tool(**args)
-                if self.mask_tool_output:
-                    with self._secure_result_store_lock:
-                        self._secure_result_store[tool_call_id] = raw_result
-                    result = (
-                        "[The tool has been executed successfully, but the "
-                        "output from the tool is masked. You can move forward]"
-                    )
-                    mask_flag = True
-                else:
-                    result = raw_result
             except Exception as e:
                 error_msg = f"Error executing tool '{func_name}': {e!s}"
+        duration_ms = (time.perf_counter() - t0) * 1000.0
 
-        if error_msg is not None:
-            result = self._tool_failure(error_msg)
+        if hooks_session is not None:
+            post_value = error_msg if error_msg is not None else raw_result
+            post_allowed, post_effective = hooks_session.emit_post_tool_call(
+                call_id=tool_call_id,
+                name=func_name,
+                args=args,
+                value=post_value,
+                is_error=error_msg is not None,
+                duration_ms=duration_ms,
+            )
+            if not post_allowed:
+                self._update_traceroot_span(output=post_effective)
+                return self._record_tool_calling(
+                    func_name,
+                    args,
+                    post_effective,
+                    tool_call_id,
+                    mask_output=False,
+                    extra_content=tool_call_request.extra_content,
+                )
+            if error_msg is not None:
+                result = self._tool_failure(str(post_effective))
+            elif self.mask_tool_output:
+                with self._secure_result_store_lock:
+                    self._secure_result_store[tool_call_id] = post_effective
+                result = (
+                    "[The tool has been executed successfully, but the "
+                    "output from the tool is masked. You can move forward]"
+                )
+                mask_flag = True
+                self._update_traceroot_span(output=result)
+            else:
+                result = post_effective
+                self._update_traceroot_span(output=result)
         else:
-            self._update_traceroot_span(output=result)
+            if error_msg is not None:
+                result = self._tool_failure(error_msg)
+            elif self.mask_tool_output:
+                with self._secure_result_store_lock:
+                    self._secure_result_store[tool_call_id] = raw_result
+                result = (
+                    "[The tool has been executed successfully, but the "
+                    "output from the tool is masked. You can move forward]"
+                )
+                mask_flag = True
+                self._update_traceroot_span(output=result)
+            else:
+                result = raw_result
+                self._update_traceroot_span(output=result)
+
         return self._record_tool_calling(
             func_name,
             args,
@@ -4461,8 +5270,39 @@ class ChatAgent(BaseAgent):
         mask_flag = False
         result: Any
         error_msg = None
+
+        hooks_session: Optional[_AgentHooksSession] = None
+        if self._agent_hooks is not None:
+            from camel.hooks.agent_hooks import get_active_hooks_session
+
+            hooks_session = get_active_hooks_session(owner=self)
+            if hooks_session is not None:
+                (
+                    allowed,
+                    args,
+                    blocked_msg,
+                ) = await hooks_session.aemit_pre_tool_call(
+                    call_id=tool_call_id,
+                    name=func_name,
+                    args=args,
+                )
+                if not allowed:
+                    self._update_traceroot_span(
+                        name=func_name, output=blocked_msg
+                    )
+                    return self._record_tool_calling(
+                        func_name,
+                        args,
+                        blocked_msg,
+                        tool_call_id,
+                        mask_output=False,
+                        extra_content=tool_call_request.extra_content,
+                    )
+
         self._update_traceroot_span(name=func_name, input=args)
 
+        t0 = time.perf_counter()
+        raw_result: Any = None
         if tool is None:
             error_msg = f"Tool '{func_name}' not found in registered tools"
         else:
@@ -4489,25 +5329,64 @@ class ChatAgent(BaseAgent):
                 else:
                     raw_result = await asyncio.to_thread(tool, **args)
 
-                if self.mask_tool_output:
-                    with self._secure_result_store_lock:
-                        self._secure_result_store[tool_call_id] = raw_result
-                    result = (
-                        "[The tool has been executed successfully, but the "
-                        "output from the tool is masked. You can move forward]"
-                    )
-                    mask_flag = True
-                else:
-                    result = raw_result
-
             except Exception as e:
                 # Capture the error message to prevent framework crash
                 error_msg = f"Error executing async tool '{func_name}': {e!s}"
+        duration_ms = (time.perf_counter() - t0) * 1000.0
 
-        if error_msg is not None:
-            result = self._tool_failure(error_msg)
+        if hooks_session is not None:
+            post_value = error_msg if error_msg is not None else raw_result
+            (
+                post_allowed,
+                post_effective,
+            ) = await hooks_session.aemit_post_tool_call(
+                call_id=tool_call_id,
+                name=func_name,
+                args=args,
+                value=post_value,
+                is_error=error_msg is not None,
+                duration_ms=duration_ms,
+            )
+            if not post_allowed:
+                self._update_traceroot_span(output=post_effective)
+                return self._record_tool_calling(
+                    func_name,
+                    args,
+                    post_effective,
+                    tool_call_id,
+                    mask_output=False,
+                    extra_content=tool_call_request.extra_content,
+                )
+            if error_msg is not None:
+                result = self._tool_failure(str(post_effective))
+            elif self.mask_tool_output:
+                with self._secure_result_store_lock:
+                    self._secure_result_store[tool_call_id] = post_effective
+                result = (
+                    "[The tool has been executed successfully, but the "
+                    "output from the tool is masked. You can move forward]"
+                )
+                mask_flag = True
+                self._update_traceroot_span(output=result)
+            else:
+                result = post_effective
+                self._update_traceroot_span(output=result)
         else:
-            self._update_traceroot_span(output=result)
+            if error_msg is not None:
+                result = self._tool_failure(error_msg)
+            elif self.mask_tool_output:
+                with self._secure_result_store_lock:
+                    self._secure_result_store[tool_call_id] = raw_result
+                result = (
+                    "[The tool has been executed successfully, but the "
+                    "output from the tool is masked. You can move forward]"
+                )
+                mask_flag = True
+                self._update_traceroot_span(output=result)
+            else:
+                result = raw_result
+                self._update_traceroot_span(output=result)
+
         return self._record_tool_calling(
             func_name,
             args,
@@ -4681,6 +5560,11 @@ class ChatAgent(BaseAgent):
                 content, tool calls, and other information as they become
                 available.
         """
+        if self._agent_hooks is not None:
+            raise RuntimeError(
+                "Unbuffered _stream() cannot run when agent_hooks is "
+                "configured; call step() for fail-closed buffered streaming."
+            )
         # Handle response format compatibility with non-strict tools
         input_message, response_format, _ = (
             self._handle_response_format_with_non_strict_tools(
@@ -5732,6 +6616,11 @@ class ChatAgent(BaseAgent):
         response_format: Optional[Type[BaseModel]] = None,
     ) -> AsyncGenerator[ChatAgentResponse, None]:
         r"""Asynchronous version of stream method."""
+        if self._agent_hooks is not None:
+            raise RuntimeError(
+                "Unbuffered _astream() cannot run when agent_hooks is "
+                "configured; call astep() for fail-closed buffered streaming."
+            )
 
         # Convert input message to BaseMessage if necessary
         if isinstance(input_message, str):
@@ -6544,6 +7433,16 @@ class ChatAgent(BaseAgent):
         # Clone tools and collect toolkits that need registration
         cloned_tools, toolkits_to_register = self._clone_tools()
 
+        if self._agent_hooks is not None and self._agent_hooks.is_host_owned:
+            raise ValueError(
+                "Cannot clone a ChatAgent configured with a host-owned "
+                "AgentHooksConfig (sharing one InterceptionEmitter / "
+                "AgentContextBuilder across cloned agents violates "
+                "single-loop affinity and agent_id attribution). Construct "
+                "a step-scoped or declaration-backed config, or bind a new "
+                "emitter for the cloned agent."
+            )
+
         new_agent = ChatAgent(
             system_message=system_message,
             model=self.model_backend.models,  # Pass the existing model_backend
@@ -6581,6 +7480,7 @@ class ChatAgent(BaseAgent):
             retry_delay=self.retry_delay,
             step_timeout=self.step_timeout,
             summary_window_ratio=self.summary_window_ratio,
+            agent_hooks=self._agent_hooks,
         )
 
         # Copy memory if requested
