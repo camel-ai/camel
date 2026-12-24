@@ -316,6 +316,19 @@ class FaissStorage(BaseVectorStorage):
         if not records:
             return
 
+        # Remove records with IDs that already exist before re-adding them.
+        # Otherwise FAISS appends a new vector while the mappings are
+        # overwritten, leaving ghost vectors and corrupting index positions.
+        existing_ids = list(
+            dict.fromkeys(
+                record.id
+                for record in records
+                if record.id in self._id_to_index
+            )
+        )
+        if existing_ids:
+            self.delete(ids=existing_ids)
+
         # Check if the index needs training (for IVF indexes)
         if self.index_type.startswith('IVF') and not self._index.is_trained:
             # For IVF indexes, we need to train with vectors before adding
@@ -329,6 +342,11 @@ class FaissStorage(BaseVectorStorage):
 
         # Add each record to the index
         for record in records:
+            # Handle duplicate IDs within the same batch by removing the
+            # previously added record before re-adding it.
+            if record.id in self._id_to_index:
+                self.delete(ids=[record.id])
+
             # Normalize vector if using cosine similarity
             vector = np.array(record.vector, dtype=np.float32).reshape(1, -1)
             if self.distance == VectorDistance.COSINE:
