@@ -61,7 +61,12 @@ def delete_records(table: str) -> str:
 
 
 class GovernanceGuard:
-    """Sample AGENT-HOOKS-0.1 interceptor enforcing tool & content rules."""
+    """Demo-only AGENT-HOOKS-0.1 interceptor enforcing tool & content rules.
+
+    Note: The substring prompt-injection check below is intentionally simple
+    for illustration; production deployments should plug in a dedicated policy
+    engine (such as ``agent-control-spec``) or classifier.
+    """
 
     def intercept(self, ctx: Dict[str, Any]) -> Verdict:
         point = ctx["interception_point"]
@@ -144,6 +149,19 @@ def main() -> None:
             f"decision={rec.verdict.decision.value:9s} "
             f"reason={rec.verdict.reason or '-'}"
         )
+
+    assert any(
+        r.interception_point.value == "input"
+        and r.verdict.decision.value == "deny"
+        and r.verdict.reason == "prompt_injection_detected"
+        for r in records
+    ), "Expected input prompt-injection denial in audit records."
+    assert any(
+        r.interception_point.value == "pre_tool_call"
+        and r.verdict.decision.value == "deny"
+        and r.verdict.reason == "destructive_tool_forbidden"
+        for r in records
+    ), "Expected destructive pre_tool_call denial in audit records."
 
 
 if __name__ == "__main__":

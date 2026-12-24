@@ -57,7 +57,6 @@ from openai.types.chat import ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from openai.types.chat.chat_completion_message_tool_call import (
     ChatCompletionMessageToolCall,
-    Function,
 )
 from openai.types.completion_usage import CompletionUsage
 from pydantic import BaseModel
@@ -96,9 +95,11 @@ _DEFAULT_TIMEOUT = 5.0
 _DEFAULT_MAX_RECORDS = 1024
 _DEFAULT_MAX_STREAM_CHUNKS = 8192
 _DEFAULT_MAX_STREAM_CHARS = 4_000_000
+_MAX_CONCURRENT_BRIDGES = 64
 _BRIDGE_JOIN_TIMEOUT = 5.0
 _BRIDGE_TIMEOUT_GRACE = 2.0
 _SHUTDOWN_TIMEOUT = 5.0
+_BRIDGE_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_BRIDGES)
 
 #: Binding kind registered for CAMEL host declarations (spec §7.7).
 CAMEL_INTERCEPTOR_KIND = "camel.interceptor"
@@ -151,7 +152,7 @@ _SDK_MISSING_MESSAGE = (
 
 _DECLARATION_SDK_MISSING_MESSAGE = (
     "Loading an agent-hooks host declaration requires `agent-hooks-sdk` "
-    "0.1.0b2 or later. Upgrade it with "
+    "0.1.0b3 or later. Upgrade it with "
     "`pip install --upgrade agent-hooks-sdk`."
 )
 
@@ -227,6 +228,61 @@ def _validate_max_records(max_records: int | None) -> int | None:
     return max_records
 
 
+def _validate_positive_int(value: int, *, name: str) -> int:
+    """Validate a strictly positive integer bound."""
+    if isinstance(value, bool) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+def _validate_identity_provider(
+    identity_provider: str | IdentityProvider | None,
+) -> str | IdentityProvider | None:
+    """Eagerly validate ``identity_provider`` before session startup."""
+    if identity_provider is None or identity_provider == _JCS_SHA256:
+        return identity_provider
+    from agent_hooks import IdentityProvider as _IdProvider
+
+    if isinstance(identity_provider, _IdProvider):
+        return identity_provider
+    raise ValueError(
+        "identity_provider must be 'jcs-sha256', an IdentityProvider "
+        f"instance, or None; got {identity_provider!r}."
+    )
+
+
+def _validate_registry_surface(registry: HostRegistry) -> None:
+    """Ensure a caller-supplied ``HostRegistry`` does not advertise points,
+    capabilities, or postures that CAMEL does not implement."""
+    expected = _build_camel_host_surface()
+    actual = getattr(registry, "surface", None)
+    if actual is None:
+        return
+    extra_points = actual.interception_points - expected.interception_points
+    if extra_points:
+        raise ValueError(
+            "Caller registry advertises interception points CAMEL does not "
+            f"emit: {sorted(p.value for p in extra_points)}."
+        )
+    extra_caps = actual.capabilities - expected.capabilities
+    if extra_caps:
+        raise ValueError(
+            "Caller registry advertises capabilities CAMEL does not "
+            f"implement: {sorted(extra_caps)}."
+        )
+    if actual.tool_seam_host_error != expected.tool_seam_host_error:
+        raise ValueError(
+            "Caller registry surface tool_seam_host_error must be "
+            f"{expected.tool_seam_host_error!r}, got "
+            f"{actual.tool_seam_host_error!r}."
+        )
+    if actual.streams_unbuffered:
+        raise ValueError(
+            "Caller registry surface cannot set streams_unbuffered=True; "
+            "CAMEL buffers governed streams fail-closed."
+        )
+
+
 def _validate_timeout(timeout: float | None) -> float | None:
     """Validate per-interceptor timeout configuration."""
     if timeout is None:
@@ -298,6 +354,11 @@ def _normalize_interceptors(
                 raw_points = tuple(
                     getattr(p, "value", str(p)) for p in item.at
                 )
+                if not raw_points:
+                    raise ValueError(
+                        "InterceptorBinding.at must contain at least one "
+                        "interception point or be None."
+                    )
                 for pt in raw_points:
                     if pt not in valid_points:
                         try:
@@ -351,11 +412,11 @@ def _build_camel_registry(
     """Create or augment a ``HostRegistry`` with ``camel.interceptor``."""
     from agent_hooks import HostRegistry
 
-    registry = (
-        base_registry
-        if base_registry is not None
-        else HostRegistry(surface=_build_camel_host_surface())
-    )
+    if base_registry is not None:
+        _validate_registry_surface(base_registry)
+        registry = base_registry
+    else:
+        registry = HostRegistry(surface=_build_camel_host_surface())
     if interceptors is not None:
         lookup = dict(interceptors)
 
@@ -406,6 +467,8 @@ class AgentHooksConfig:
     max_records: int | None = _DEFAULT_MAX_RECORDS
     record_sink: Callable[[InterceptionRecord], None] | None = None
     l2_fields: tuple[tuple[str, Any], ...] = ()
+    max_stream_chunks: int = _DEFAULT_MAX_STREAM_CHUNKS
+    max_stream_chars: int = _DEFAULT_MAX_STREAM_CHARS
     emitter: InterceptionEmitter | None = None
     builder: AgentContextBuilder | None = None
     declaration: HostDeclaration | None = None
@@ -436,6 +499,10 @@ class AgentHooksConfig:
             )
         _validate_timeout(self.timeout)
         _validate_max_records(self.max_records)
+        _validate_positive_int(
+            self.max_stream_chunks, name="max_stream_chunks"
+        )
+        _validate_positive_int(self.max_stream_chars, name="max_stream_chars")
         if self.l2_fields:
             _validate_l2_fields(dict(self.l2_fields))
 
@@ -461,6 +528,8 @@ def create_agent_hooks_config(
     max_records: int | None = _DEFAULT_MAX_RECORDS,
     record_sink: Callable[[InterceptionRecord], None] | None = None,
     l2_fields: Mapping[str, Any] | None = None,
+    max_stream_chunks: int = _DEFAULT_MAX_STREAM_CHUNKS,
+    max_stream_chars: int = _DEFAULT_MAX_STREAM_CHARS,
 ) -> AgentHooksConfig:
     """Create a step-scoped Agent Hooks configuration for ``ChatAgent``.
 
@@ -491,22 +560,32 @@ def create_agent_hooks_config(
     """
     _require_sdk()
     validated_l2 = _validate_l2_fields(l2_fields)
+    validated_id = _validate_identity_provider(identity_provider)
     return AgentHooksConfig(
         interceptors=_normalize_interceptors(interceptors),
         resolver=resolver,
         mode=mode,
         composition=composition,
-        identity_provider=identity_provider,
+        identity_provider=validated_id,
         timeout=_validate_timeout(timeout),
         max_records=_validate_max_records(max_records),
         record_sink=record_sink,
         l2_fields=tuple(validated_l2.items()),
+        max_stream_chunks=_validate_positive_int(
+            max_stream_chunks, name="max_stream_chunks"
+        ),
+        max_stream_chars=_validate_positive_int(
+            max_stream_chars, name="max_stream_chars"
+        ),
     )
 
 
 def create_agent_hooks_config_from_emitter(
     emitter: InterceptionEmitter,
     builder: AgentContextBuilder,
+    *,
+    max_stream_chunks: int = _DEFAULT_MAX_STREAM_CHUNKS,
+    max_stream_chars: int = _DEFAULT_MAX_STREAM_CHARS,
 ) -> AgentHooksConfig:
     """Attach a host-owned ``InterceptionEmitter`` and ``AgentContextBuilder``.
 
@@ -515,6 +594,11 @@ def create_agent_hooks_config_from_emitter(
     points (``input``, ``pre_model_call``, ``post_model_call``,
     ``pre_tool_call``, ``post_tool_call``, ``output``) and leaves
     ``agent_startup`` / ``agent_shutdown`` to the host.
+
+    Note: ``InterceptionEmitter`` is single-event-loop-affine (spec §12.2).
+    Prefer ``ChatAgent.astep()`` when registering async interceptors that hold
+    loop-bound clients, because each synchronous ``ChatAgent.step()`` runs on
+    its own private event loop thread.
     """
     _require_sdk()
     if emitter is None or builder is None:
@@ -524,6 +608,12 @@ def create_agent_hooks_config_from_emitter(
         builder=builder,
         timeout=None,
         max_records=None,
+        max_stream_chunks=_validate_positive_int(
+            max_stream_chunks, name="max_stream_chunks"
+        ),
+        max_stream_chars=_validate_positive_int(
+            max_stream_chars, name="max_stream_chars"
+        ),
     )
 
 
@@ -534,14 +624,18 @@ def create_agent_hooks_config_from_declaration(
     registry: HostRegistry | None = None,
     record_sink: Callable[[InterceptionRecord], None] | None = None,
     l2_fields: Mapping[str, Any] | None = None,
+    max_stream_chunks: int = _DEFAULT_MAX_STREAM_CHUNKS,
+    max_stream_chars: int = _DEFAULT_MAX_STREAM_CHARS,
 ) -> AgentHooksConfig:
     """Create a step-scoped config backed by an Agent Hooks host declaration.
 
     Accepts a :class:`~agent_hooks.HostDeclaration`, parsed JSON mapping,
     JSON string, or path to a declaration JSON file (spec §7.7). Validates
     the declaration eagerly against CAMEL's :class:`~agent_hooks.HostSurface`
-    so misconfigurations fail immediately at construction time rather than
-    mid-step.
+    via ``registry.resolve(...)`` without double-invoking kind resolvers.
+    Note that each ``ChatAgent`` step builds a fresh emitter via the
+    registered kind resolvers, so custom resolvers should be repeatable
+    factories.
     """
     _require_declaration_sdk()
     from agent_hooks import HostDeclaration, InterceptionEmitter
@@ -568,7 +662,8 @@ def create_agent_hooks_config_from_declaration(
     resolved_registry = _build_camel_registry(
         interceptors=interceptors, base_registry=registry
     )
-    # Fail fast by resolving the declaration against the registry now.
+    # Validate schema, surface, and step-11 binding resolution eagerly at
+    # load time per spec §7.7.9 (e.g. AH-CTK-138 binding_rejected).
     InterceptionEmitter.from_declaration(resolved_decl, resolved_registry)
 
     validated_l2 = _validate_l2_fields(l2_fields)
@@ -579,6 +674,12 @@ def create_agent_hooks_config_from_declaration(
         max_records=None,
         record_sink=record_sink,
         l2_fields=tuple(validated_l2.items()),
+        max_stream_chunks=_validate_positive_int(
+            max_stream_chunks, name="max_stream_chunks"
+        ),
+        max_stream_chars=_validate_positive_int(
+            max_stream_chars, name="max_stream_chars"
+        ),
     )
 
 
@@ -607,6 +708,11 @@ class _SyncAsyncBridge:
     )
 
     def __init__(self) -> None:
+        if not _BRIDGE_SEMAPHORE.acquire(timeout=_BRIDGE_JOIN_TIMEOUT):
+            raise RuntimeError(
+                "CAMEL agent-hooks concurrent sync bridge limit "
+                f"({_MAX_CONCURRENT_BRIDGES}) exceeded."
+            )
         self._lock = threading.Lock()
         self._closed = False
         self._poisoned = False
@@ -617,7 +723,11 @@ class _SyncAsyncBridge:
             name="camel-agent-hooks-loop",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            _BRIDGE_SEMAPHORE.release()
+            raise
         if not self._ready.wait(timeout=_BRIDGE_JOIN_TIMEOUT):
             with self._lock:
                 self._closed = True
@@ -634,14 +744,12 @@ class _SyncAsyncBridge:
     def _run_loop(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        with self._lock:
-            if self._closed:
-                asyncio.set_event_loop(None)
-                loop.close()
-                return
-            self._loop = loop
-        self._ready.set()
         try:
+            with self._lock:
+                if self._closed:
+                    return
+                self._loop = loop
+            self._ready.set()
             loop.run_forever()
         finally:
             try:
@@ -661,36 +769,40 @@ class _SyncAsyncBridge:
             finally:
                 asyncio.set_event_loop(None)
                 loop.close()
+                _BRIDGE_SEMAPHORE.release()
 
     def run(
         self, coro: Coroutine[Any, Any, _T], *, timeout: float | None = None
     ) -> _T:
         """Execute ``coro`` on the private loop with bounded cancellation."""
+        done_evt = threading.Event()
+
+        async def _tracked() -> _T:
+            try:
+                return await coro
+            finally:
+                done_evt.set()
+
         with self._lock:
             if self._closed or self._poisoned or self._loop is None:
                 coro.close()
                 raise RuntimeError("AgentHooks sync bridge is closed.")
             future: concurrent.futures.Future[_T] = (
-                asyncio.run_coroutine_threadsafe(coro, self._loop)
+                asyncio.run_coroutine_threadsafe(_tracked(), self._loop)
             )
         try:
             return future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            try:
-                future.result(timeout=0.5)
-            except concurrent.futures.TimeoutError:
+            if not done_evt.wait(timeout=0.5):
                 with self._lock:
                     self._poisoned = True
-            except BaseException:
-                pass
             raise
         except BaseException:
             future.cancel()
-            try:
-                future.result(timeout=0.5)
-            except BaseException:
-                pass
+            if not done_evt.wait(timeout=0.5):
+                with self._lock:
+                    self._poisoned = True
             raise
 
     def close(self) -> None:
@@ -796,19 +908,28 @@ def _input_role_str(message: BaseMessage) -> str:
 
 
 def _project_input_content(message: BaseMessage) -> Any:
-    """Project a CAMEL ``BaseMessage`` input payload."""
-    if message.image_list:
-        return {
-            "text": message.content,
-            "image_count": len(message.image_list),
-        }
+    """Project a CAMEL ``BaseMessage`` input payload including media flags."""
+    has_images = bool(message.image_list)
+    has_video = bool(message.video_bytes)
+    if has_images or has_video:
+        payload: dict[str, Any] = {"text": message.content}
+        if has_images and message.image_list is not None:
+            payload["image_count"] = len(message.image_list)
+        if has_video and message.video_bytes is not None:
+            payload["video_bytes_len"] = len(message.video_bytes)
+        return payload
     return message.content
 
 
 def _apply_input_transform(
     original: BaseMessage, before_content: Any, after: Any
 ) -> BaseMessage:
-    """Apply a transformed ``input`` target onto a fresh ``BaseMessage``."""
+    """Apply a transformed ``input`` target onto a fresh ``BaseMessage``.
+
+    When a transform replaces a multimodal payload with a plain string or
+    ``None``, original ``image_list`` and ``video_bytes`` are stripped so
+    unapproved media cannot bypass input redaction.
+    """
     if not isinstance(after, Mapping) or "content" not in after:
         raise AgentHooksWriteBackError(
             "agent-hooks input transform must produce a mapping with "
@@ -817,21 +938,34 @@ def _apply_input_transform(
     after_content = after["content"]
     if _wire_equal(after_content, before_content):
         return original
+    strip_images = False
+    strip_video = False
     if after_content is None:
         new_content = ""
+        strip_images = True
+        strip_video = True
     elif isinstance(after_content, str):
         new_content = after_content
-    elif (
-        isinstance(after_content, Mapping)
-        and isinstance(after_content.get("text"), str)
-        and original.image_list
+        strip_images = True
+        strip_video = True
+    elif isinstance(after_content, Mapping) and isinstance(
+        after_content.get("text"), str
     ):
         new_content = cast(str, after_content["text"])
+        if not after_content.get("image_count"):
+            strip_images = True
+        if not after_content.get("video_bytes_len"):
+            strip_video = True
     else:
         raise AgentHooksWriteBackError(
             "agent-hooks input transform produced an unsupported content type."
         )
-    return original.create_new_instance(new_content)
+    rebuilt = original.create_new_instance(new_content)
+    if strip_images:
+        rebuilt.image_list = None
+    if strip_video:
+        rebuilt.video_bytes = None
+    return rebuilt
 
 
 def _project_openai_messages(
@@ -894,35 +1028,78 @@ def _project_tool_calls(
     ]
 
 
+def _project_tool_declarations(
+    tool_schemas: Sequence[Mapping[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Project OpenAI tool schemas onto AGENT-HOOKS-0.1 ``tool_decl`` objects
+    (``{name, description?, schema?}`` per ``pre_model_call.schema.json``)."""
+    if not tool_schemas:
+        return None
+    decls: list[dict[str, Any]] = []
+    for raw in tool_schemas:
+        raw_fn = raw.get("function")
+        fn: Mapping[str, Any] = raw_fn if isinstance(raw_fn, Mapping) else raw
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        decl: dict[str, Any] = {"name": name}
+        desc = fn.get("description")
+        if isinstance(desc, str):
+            decl["description"] = desc
+        params = fn.get("parameters") or fn.get("schema")
+        if isinstance(params, Mapping):
+            decl["schema"] = cast(
+                dict[str, Any], _make_json_safe(dict(params))
+            )
+        decls.append(decl)
+    return decls or None
+
+
 def _project_usage(
     usage_dict: Mapping[str, Any] | None,
 ) -> dict[str, int] | None:
-    """Extract integer token usage counts per spec §4."""
+    """Extract non-negative token counts per ``post_model_call.schema.json``
+    (``prompt_tokens`` / ``completion_tokens``)."""
     if not usage_dict:
         return None
     out: dict[str, int] = {}
     prompt = usage_dict.get("prompt_tokens")
     completion = usage_dict.get("completion_tokens")
-    total = usage_dict.get("total_tokens")
-    if isinstance(prompt, int) and not isinstance(prompt, bool):
-        out["input_tokens"] = prompt
-    if isinstance(completion, int) and not isinstance(completion, bool):
-        out["output_tokens"] = completion
-    if isinstance(total, int) and not isinstance(total, bool):
-        out["total_tokens"] = total
+    if (
+        isinstance(prompt, int)
+        and not isinstance(prompt, bool)
+        and prompt >= 0
+    ):
+        out["prompt_tokens"] = prompt
+    if (
+        isinstance(completion, int)
+        and not isinstance(completion, bool)
+        and completion >= 0
+    ):
+        out["completion_tokens"] = completion
     return out or None
 
 
 def _project_model_response_content(response: ModelResponse) -> Any:
-    """Project ``ModelResponse.output_messages`` content."""
+    """Project ``ModelResponse.output_messages`` content (including
+    ``reasoning_content`` when present so reasoning traces are mediated)."""
     if not response.output_messages:
         return ""
     if len(response.output_messages) == 1:
-        return response.output_messages[0].content
-    return [
-        {"role": "assistant", "content": msg.content}
-        for msg in response.output_messages
-    ]
+        msg = response.output_messages[0]
+        if msg.reasoning_content:
+            return {
+                "text": msg.content,
+                "reasoning_content": msg.reasoning_content,
+            }
+        return msg.content
+    projected: list[dict[str, Any]] = []
+    for msg in response.output_messages:
+        entry: dict[str, Any] = {"role": "assistant", "content": msg.content}
+        if msg.reasoning_content:
+            entry["reasoning_content"] = msg.reasoning_content
+        projected.append(entry)
+    return projected
 
 
 def _apply_post_model_transform(
@@ -957,19 +1134,33 @@ def _apply_post_model_transform(
     if not content_changed and not tools_changed and not finish_changed:
         return response
 
-    def _rebuilt_message(src: BaseMessage | None, text: str) -> BaseMessage:
+    def _rebuilt_message(
+        src: BaseMessage | None,
+        text: str,
+        *,
+        reasoning: str | None = None,
+    ) -> BaseMessage:
         if src is not None:
             msg = src.create_new_instance(text)
-            # Clear stale structured/reasoning fields so redactions cannot
-            # leak original unredacted data through .parsed/.reasoning_content.
+            # Clear stale structured/reasoning/logprobs fields so redactions
+            # cannot leak original unredacted data through .parsed,
+            # .reasoning_content, or meta_dict['logprobs_info'].
             msg.parsed = None
-            msg.reasoning_content = None
+            msg.reasoning_content = reasoning
+            if (
+                isinstance(msg.meta_dict, dict)
+                and "logprobs_info" in msg.meta_dict
+            ):
+                copied_meta = dict(msg.meta_dict)
+                copied_meta.pop("logprobs_info", None)
+                msg.meta_dict = copied_meta
             return msg
         return BaseMessage(
             role_name=role_name,
             role_type=role_type,
             meta_dict={},
             content=text,
+            reasoning_content=reasoning,
         )
 
     new_messages = list(response.output_messages)
@@ -981,22 +1172,43 @@ def _apply_post_model_transform(
             # Single string replacement supersedes all choices so multi-choice
             # entries [1:] cannot retain unredacted content.
             new_messages = [_rebuilt_message(first, after_content)]
+        elif isinstance(after_content, Mapping) and isinstance(
+            after_content.get("text"), str
+        ):
+            first = new_messages[0] if new_messages else None
+            raw_reasoning = after_content.get("reasoning_content")
+            reasoning = (
+                raw_reasoning if isinstance(raw_reasoning, str) else None
+            )
+            new_messages = [
+                _rebuilt_message(
+                    first,
+                    cast(str, after_content["text"]),
+                    reasoning=reasoning,
+                )
+            ]
         elif isinstance(after_content, list):
             rebuilt: list[BaseMessage] = []
             for idx, item in enumerate(after_content):
+                item_reasoning: str | None = None
                 if isinstance(item, str):
                     text = item
                 elif isinstance(item, Mapping) and isinstance(
                     item.get("content"), str
                 ):
                     text = cast(str, item["content"])
+                    raw_r = item.get("reasoning_content")
+                    if isinstance(raw_r, str):
+                        item_reasoning = raw_r
                 else:
                     raise AgentHooksWriteBackError(
                         "agent-hooks post_model_call transform produced an "
                         "unsupported message content item."
                     )
                 src = new_messages[idx] if idx < len(new_messages) else None
-                rebuilt.append(_rebuilt_message(src, text))
+                rebuilt.append(
+                    _rebuilt_message(src, text, reasoning=item_reasoning)
+                )
             new_messages = rebuilt
         else:
             raise AgentHooksWriteBackError(
@@ -1157,8 +1369,10 @@ def _assemble_chat_completion(
     complete response before any bytes egress."""
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
-    tool_calls_acc: dict[int, dict[str, Any]] = {}
-    finish_reason: str = "stop"
+    tool_calls_acc: dict[tuple[int, str], dict[str, Any]] = {}
+    tool_calls_order: list[tuple[int, str]] = []
+    active_key_by_idx: dict[int, tuple[int, str]] = {}
+    finish_reason: str | None = None
     response_id = ""
     model_name = fallback_model
     created = int(time.time())
@@ -1186,7 +1400,11 @@ def _assemble_chat_completion(
         choices = getattr(chunk, "choices", None) or []
         if not choices:
             continue
-        choice = choices[0]
+        # Find choice index 0 (or reject unexpected multi-choice streams).
+        choice = next(
+            (c for c in choices if (getattr(c, "index", 0) or 0) == 0),
+            choices[0],
+        )
         if getattr(choice, "finish_reason", None):
             finish_reason = str(choice.finish_reason)
         delta = getattr(choice, "delta", None)
@@ -1199,12 +1417,30 @@ def _assemble_chat_completion(
         delta_tcs = getattr(delta, "tool_calls", None) or []
         for tc in delta_tcs:
             idx = getattr(tc, "index", 0) or 0
-            entry = tool_calls_acc.setdefault(
-                idx,
-                {"id": "", "name": "", "arguments": []},
-            )
-            if getattr(tc, "id", None):
-                entry["id"] = tc.id
+            tc_id = getattr(tc, "id", None) or ""
+            prev_key = active_key_by_idx.get(idx)
+            if tc_id and (prev_key is None or prev_key[1] != tc_id):
+                key = (idx, tc_id)
+                active_key_by_idx[idx] = key
+            elif prev_key is not None:
+                key = prev_key
+            else:
+                key = (idx, f"call_{uuid.uuid4().hex[:12]}")
+                active_key_by_idx[idx] = key
+            if key not in tool_calls_acc:
+                tool_calls_acc[key] = {
+                    "id": tc_id or key[1],
+                    "name": "",
+                    "arguments": [],
+                    "extra_content": None,
+                }
+                tool_calls_order.append(key)
+            entry = tool_calls_acc[key]
+            if tc_id:
+                entry["id"] = tc_id
+            tc_extra = getattr(tc, "extra_content", None)
+            if tc_extra is not None:
+                entry["extra_content"] = tc_extra
             fn = getattr(tc, "function", None)
             if fn is not None:
                 if getattr(fn, "name", None):
@@ -1212,21 +1448,31 @@ def _assemble_chat_completion(
                 if getattr(fn, "arguments", None):
                     entry["arguments"].append(fn.arguments)
 
+    if finish_reason is None:
+        raise RuntimeError(
+            "Buffered model stream ended without a finish_reason (truncated "
+            "or incomplete stream)."
+        )
+
     assembled_tcs: list[ChatCompletionMessageToolCall] | None = None
-    if tool_calls_acc:
+    if tool_calls_order:
         assembled_tcs = []
-        for idx in sorted(tool_calls_acc):
-            entry = tool_calls_acc[idx]
+        for key in tool_calls_order:
+            entry = tool_calls_acc[key]
             call_id = entry["id"] or f"call_{uuid.uuid4().hex[:12]}"
+            raw_args = "".join(entry["arguments"]).strip() or "{}"
+            tc_payload: dict[str, Any] = {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": entry["name"],
+                    "arguments": raw_args,
+                },
+            }
+            if entry["extra_content"] is not None:
+                tc_payload["extra_content"] = entry["extra_content"]
             assembled_tcs.append(
-                ChatCompletionMessageToolCall(
-                    id=call_id,
-                    type="function",
-                    function=Function(
-                        name=entry["name"],
-                        arguments="".join(entry["arguments"]),
-                    ),
-                )
+                ChatCompletionMessageToolCall.model_validate(tc_payload)
             )
 
     msg_payload: dict[str, Any] = {
@@ -1272,11 +1518,14 @@ def _chunk_char_count(chunk: Any) -> int:
         if isinstance(getattr(delta, "reasoning_content", None), str):
             total += len(delta.reasoning_content)
         for tc in getattr(delta, "tool_calls", None) or ():
+            if isinstance(getattr(tc, "id", None), str):
+                total += len(tc.id)
             fn = getattr(tc, "function", None)
-            if fn is not None and isinstance(
-                getattr(fn, "arguments", None), str
-            ):
-                total += len(fn.arguments)
+            if fn is not None:
+                if isinstance(getattr(fn, "name", None), str):
+                    total += len(fn.name)
+                if isinstance(getattr(fn, "arguments", None), str):
+                    total += len(fn.arguments)
     return total
 
 
@@ -1374,6 +1623,74 @@ async def materialize_async_stream(
     return _assemble_chat_completion(chunks, fallback_model=fallback_model)
 
 
+def materialize_sync_stream_manager(
+    manager: Any,
+    *,
+    max_chunks: int = _DEFAULT_MAX_STREAM_CHUNKS,
+    max_chars: int = _DEFAULT_MAX_STREAM_CHARS,
+) -> ChatCompletion:
+    """Drain an OpenAI ``ChatCompletionStreamManager`` into a bounded
+    ``ChatCompletion``."""
+    count = 0
+    buffered_chars = 0
+    with manager as stream:
+        for event in stream:
+            count += 1
+            if count > max_chunks:
+                raise RuntimeError(
+                    "Buffered model stream exceeded maximum chunk limit "
+                    f"({max_chunks})."
+                )
+            chunk = getattr(event, "chunk", event)
+            buffered_chars += _chunk_char_count(chunk)
+            if buffered_chars > max_chars:
+                raise RuntimeError(
+                    "Buffered model stream exceeded maximum character limit "
+                    f"({max_chars})."
+                )
+        final = stream.get_final_completion()
+    if not isinstance(final, ChatCompletion):
+        raise TypeError(
+            "Expected ChatCompletion from stream manager, got "
+            f"{type(final).__name__}"
+        )
+    return final
+
+
+async def materialize_async_stream_manager(
+    manager: Any,
+    *,
+    max_chunks: int = _DEFAULT_MAX_STREAM_CHUNKS,
+    max_chars: int = _DEFAULT_MAX_STREAM_CHARS,
+) -> ChatCompletion:
+    """Drain an OpenAI ``AsyncChatCompletionStreamManager`` into a bounded
+    ``ChatCompletion``."""
+    count = 0
+    buffered_chars = 0
+    async with manager as stream:
+        async for event in stream:
+            count += 1
+            if count > max_chunks:
+                raise RuntimeError(
+                    "Buffered model stream exceeded maximum chunk limit "
+                    f"({max_chunks})."
+                )
+            chunk = getattr(event, "chunk", event)
+            buffered_chars += _chunk_char_count(chunk)
+            if buffered_chars > max_chars:
+                raise RuntimeError(
+                    "Buffered model stream exceeded maximum character limit "
+                    f"({max_chars})."
+                )
+        final = await stream.get_final_completion()
+    if not isinstance(final, ChatCompletion):
+        raise TypeError(
+            "Expected ChatCompletion from async stream manager, got "
+            f"{type(final).__name__}"
+        )
+    return final
+
+
 # ---------------------------------------------------------------------------
 # Per-step session & ContextVar binding
 # ---------------------------------------------------------------------------
@@ -1388,11 +1705,44 @@ def _compute_bridge_timeout(
 ) -> float | None:
     """Compute a safe outer sync-bridge timeout covering all sequential hops.
 
-    The SDK's ``timeout`` applies per interceptor and per approval-resolver
-    invocation; scaling the outer bridge ceiling prevents premature
-    ``concurrent.futures.TimeoutError`` cancellations that would drop
-    ``InterceptionRecord`` finalization.
+    Reads per-binding ``timeout_ms`` and ``approval_resolver_ms`` from the
+    public ``emitter.declaration`` when present; returns ``None`` if any
+    declared timeout is explicitly unbounded so sync ``step()`` never kills a
+    valid declaration/approval call prematurely.
     """
+    decl = getattr(emitter, "declaration", None)
+    if decl is not None:
+        cfg = getattr(decl, "configuration", None) or {}
+        timeouts = (
+            cfg.get("timeouts") if isinstance(cfg, Mapping) else None
+        ) or {}
+        default_ms = timeouts.get("interceptor_ms")
+        resolver_ms = timeouts.get("approval_resolver_ms")
+        bindings = getattr(decl, "bindings", None) or ()
+        total_s = 0.0
+        for binding in bindings:
+            b_ms = (
+                binding.get("timeout_ms", default_ms)
+                if isinstance(binding, Mapping)
+                else getattr(binding, "timeout_ms", default_ms)
+            )
+            if b_ms is None:
+                return None
+            total_s += float(b_ms) / 1000.0
+        if not bindings:
+            if default_ms is None:
+                return None
+            total_s = float(default_ms) / 1000.0
+        approval_cfg = (
+            cfg.get("approval") if isinstance(cfg, Mapping) else None
+        ) or {}
+        if approval_cfg.get("resolver") is not None:
+            if resolver_ms is None:
+                return None
+            # Budget up to max(1, len(bindings)) approval calls (resume).
+            total_s += max(1, len(bindings)) * (float(resolver_ms) / 1000.0)
+        return total_s + _BRIDGE_TIMEOUT_GRACE
+
     hop = per_hop_timeout
     if hop is None:
         raw = getattr(emitter, "_timeout", None)
@@ -1408,13 +1758,14 @@ def _compute_bridge_timeout(
     resolver_budget = 0.0
     if has_resolver or getattr(emitter, "_resolver", None) is not None:
         res_t = getattr(emitter, "_resolver_timeout", None)
-        resolver_budget = (
-            float(res_t)
-            if isinstance(res_t, (int, float))
+        if res_t is None and has_resolver:
+            resolver_budget = count * hop
+        elif (
+            isinstance(res_t, (int, float))
             and not isinstance(res_t, bool)
             and res_t > 0
-            else hop
-        )
+        ):
+            resolver_budget = count * float(res_t)
     return (count * hop) + resolver_budget + _BRIDGE_TIMEOUT_GRACE
 
 
@@ -1436,6 +1787,7 @@ class _AgentHooksSession:
         "_bridge",
         "_builder",
         "_config",
+        "_deadline",
         "_emitter",
         "_outer_timeout",
         "_owner",
@@ -1452,6 +1804,7 @@ class _AgentHooksSession:
         agent_id: str,
         agent_name: str | None,
         sync_mode: bool,
+        step_timeout: float | None = None,
     ) -> None:
         _require_sdk()
         from agent_hooks import (
@@ -1464,8 +1817,11 @@ class _AgentHooksSession:
         self._owner = owner
         self._started = False
         self._shutdown_emitted = False
-        self._bridge: _SyncAsyncBridge | None = (
-            _SyncAsyncBridge() if sync_mode else None
+        self._bridge: _SyncAsyncBridge | None = None
+        self._deadline: float | None = (
+            time.monotonic() + float(step_timeout)
+            if step_timeout is not None and step_timeout > 0
+            else None
         )
 
         if config.emitter is not None and config.builder is not None:
@@ -1548,6 +1904,26 @@ class _AgentHooksSession:
                 has_resolver=config.resolver is not None,
             )
 
+        # Start the sync worker thread LAST so any fallible emitter/declaration
+        # setup above cannot leak an unowned thread or event loop.
+        if sync_mode:
+            self._bridge = _SyncAsyncBridge()
+
+    @property
+    def max_stream_chunks(self) -> int:
+        return self._config.max_stream_chunks
+
+    @property
+    def max_stream_chars(self) -> int:
+        return self._config.max_stream_chars
+
+    def _effective_sync_timeout(self, timeout: float | None) -> float | None:
+        bound = timeout if timeout is not None else self._outer_timeout
+        if self._deadline is not None:
+            remaining = max(0.05, self._deadline - time.monotonic())
+            bound = remaining if bound is None else min(bound, remaining)
+        return bound
+
     @property
     def emitter(self) -> InterceptionEmitter:
         return self._emitter
@@ -1568,9 +1944,7 @@ class _AgentHooksSession:
             raise RuntimeError(
                 "Synchronous emission called on an async AgentHooks session."
             )
-        effective_timeout = (
-            timeout if timeout is not None else self._outer_timeout
-        )
+        effective_timeout = self._effective_sync_timeout(timeout)
         return self._bridge.run(coro, timeout=effective_timeout)
 
     def close_sync(self) -> None:
@@ -1618,11 +1992,7 @@ class _AgentHooksSession:
     ) -> tuple[list[Any], str]:
         request_id = str(uuid.uuid4())
         before = _project_openai_messages(openai_messages)
-        projected_tools = (
-            cast(list[dict[str, Any]], _make_json_safe(list(tool_schemas)))
-            if tool_schemas
-            else None
-        )
+        projected_tools = _project_tool_declarations(tool_schemas)
         ctx = self._builder.pre_model_call(
             model_id=model_id,
             messages=copy.deepcopy(before),
@@ -1749,7 +2119,9 @@ class _AgentHooksSession:
                 call_id,
                 exc.result.verdict.reason,
             )
-            return False, dict(args), BLOCKED_TOOL_CALL_MESSAGE
+            # Redact denied args so policy-rejected values never persist in
+            # assistant tool_calls history or reach later model turns.
+            return False, {}, BLOCKED_TOOL_CALL_MESSAGE
         effective = _apply_pre_tool_transform(
             args, before_wire, outcome.target
         )
@@ -1882,7 +2254,9 @@ class _AgentHooksSession:
 
     # ---- Point 8: agent_shutdown -------------------------------------------
 
-    async def aemit_shutdown(self, reason: str) -> None:
+    async def aemit_shutdown(
+        self, reason: str, *, suppress_cancel: bool = False
+    ) -> None:
         if (
             not self._session_scoped
             or not self._started
@@ -1911,6 +2285,8 @@ class _AgentHooksSession:
                 "(reason=%s).",
                 reason,
             )
+            if not suppress_cancel:
+                raise
         except Exception:
             logger.warning(
                 "agent-hooks agent_shutdown emission failed (reason=%s).",
@@ -1934,7 +2310,8 @@ class _AgentHooksSession:
             return
         try:
             self._run_sync(
-                self.aemit_shutdown(reason), timeout=_SHUTDOWN_TIMEOUT + 1.0
+                self.aemit_shutdown(reason, suppress_cancel=True),
+                timeout=_SHUTDOWN_TIMEOUT + 1.0,
             )
         except Exception:
             logger.warning(

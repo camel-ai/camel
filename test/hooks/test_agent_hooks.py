@@ -1396,6 +1396,329 @@ def test_stream_materializer_bounds_and_invalid_config_rejected() -> None:
         AgentHooksConfig(emitter=object())  # type: ignore[arg-type]
 
 
+@_needs_agent_hooks
+def test_emitted_contexts_conform_to_agent_hooks_json_schemas() -> None:
+    import jsonschema
+    from agent_hooks.ctk import _schemas
+
+    seen = _RecordingInterceptor()
+
+    def calc(x: int) -> int:
+        """Double an integer."""
+        return x * 2
+
+    model = ScriptedModel(
+        [
+            _make_completion(
+                content="",
+                tool_calls=[{"id": "c1", "name": "calc", "args": {"x": 5}}],
+                finish_reason="tool_calls",
+            ),
+            _make_completion(content="10"),
+        ]
+    )
+    agent = ChatAgent(
+        system_message="Calc",
+        model=model,
+        tools=[calc],
+        agent_hooks=create_agent_hooks_config([seen]),
+        step_timeout=None,
+    )
+    assert agent.step("double 5").msg.content == "10"
+
+    registry = _schemas.per_point_registry()
+    for ctx in seen.contexts:
+        point = ctx["interception_point"]
+        schema = _schemas.per_point_schema(point)
+        validator = jsonschema.Draft202012Validator(schema, registry=registry)
+        validator.validate(ctx)
+        if point == "pre_model_call":
+            assert ctx["tools"][0]["name"] == "calc"
+            assert "schema" in ctx["tools"][0]
+        if point == "post_model_call":
+            assert ctx["usage"] == {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+            }
+
+
+@_needs_agent_hooks
+def test_multimodal_input_and_reasoning_logprobs_redaction() -> None:
+    from agent_hooks import ALLOW, Decision, Transform, Verdict
+    from PIL import Image
+
+    from camel.messages import BaseMessage
+
+    img = Image.new("RGB", (2, 2), color="red")
+    user_msg = BaseMessage.make_user_message(
+        role_name="User",
+        content="secret prompt",
+        image_list=[img],
+        video_bytes=b"raw-video-bytes",
+    )
+
+    seen_input_ctx: List[Dict[str, Any]] = []
+    seen_post_ctx: List[Dict[str, Any]] = []
+
+    class _RedactAll:
+        def intercept(self, ctx: Dict[str, Any]) -> Verdict:
+            pt = ctx["interception_point"]
+            if pt == "input":
+                seen_input_ctx.append(dict(ctx))
+                return Verdict(
+                    decision=Decision.TRANSFORM,
+                    transform=Transform(
+                        path="$target.content", value="SAFE_TEXT_ONLY"
+                    ),
+                    reason="strip_media",
+                )
+            if pt == "post_model_call":
+                seen_post_ctx.append(dict(ctx))
+                return Verdict(
+                    decision=Decision.TRANSFORM,
+                    transform=Transform(
+                        path="$target.content", value="REDACTED_REPLY"
+                    ),
+                    reason="strip_reasoning_and_logprobs",
+                )
+            return ALLOW
+
+    msg_with_reasoning = ChatCompletionMessage.model_validate(
+        {
+            "role": "assistant",
+            "content": "RAW_REPLY",
+            "reasoning_content": "SECRET_CHAIN_OF_THOUGHT",
+        }
+    )
+    comp = ChatCompletion(
+        id="chatcmpl-reason",
+        choices=[
+            Choice(
+                finish_reason="stop",
+                index=0,
+                message=msg_with_reasoning,
+                logprobs={  # type: ignore[arg-type]
+                    "content": [
+                        {
+                            "token": "RAW_REPLY",
+                            "logprob": -0.1,
+                            "bytes": None,
+                            "top_logprobs": [],
+                        }
+                    ]
+                },
+            )
+        ],
+        created=1700000000,
+        model="reasoner",
+        object="chat.completion",
+    )
+    agent = ChatAgent(
+        model=ScriptedModel([comp]),
+        agent_hooks=create_agent_hooks_config([_RedactAll()]),
+        step_timeout=None,
+    )
+    resp = agent.step(user_msg)
+    assert seen_input_ctx[0]["input"]["content"]["video_bytes_len"] == 15
+    assert seen_input_ctx[0]["input"]["content"]["image_count"] == 1
+    assert (
+        seen_post_ctx[0]["response"]["content"]["reasoning_content"]
+        == "SECRET_CHAIN_OF_THOUGHT"
+    )
+    assert resp.msg.content == "REDACTED_REPLY"
+    assert resp.msg.reasoning_content is None
+    assert "logprobs_info" not in (resp.msg.meta_dict or {})
+    # Transformed user message in memory must not carry stripped media.
+    user_records = [
+        r.memory_record.message
+        for r in agent.memory.retrieve()
+        if r.memory_record.message.content == "SAFE_TEXT_ONLY"
+    ]
+    assert len(user_records) == 1
+    assert user_records[0].image_list is None
+    assert user_records[0].video_bytes is None
+
+
+@_needs_agent_hooks
+def test_allow_all_preserves_unparseable_structured_output() -> None:
+    class _Schema(BaseModel):
+        value: int
+
+    agent = ChatAgent(
+        model=ScriptedModel([_make_completion("not valid json")]),
+        agent_hooks=create_agent_hooks_config([_RecordingInterceptor()]),
+        step_timeout=None,
+    )
+    resp = agent.step("hi", response_format=_Schema)
+    assert resp.msg.content == "not valid json"
+    assert resp.msg.parsed is None
+
+
+@_needs_agent_hooks
+def test_auto_summarization_denial_propagates_and_host_owned_refuses() -> None:
+    from agent_hooks import (
+        ALLOW,
+        AgentContextBuilder,
+        InterceptionBlocked,
+        InterceptionEmitter,
+        Verdict,
+    )
+
+    class _DenySummarizer:
+        def intercept(self, ctx: Dict[str, Any]) -> Verdict:
+            if ctx["interception_point"] == "pre_model_call" and ctx["agent"][
+                "id"
+            ].endswith("_context_summarizer"):
+                return Verdict.deny(reason="auto_summary_blocked")
+            return ALLOW
+
+    agent = ChatAgent(
+        system_message="System",
+        model=ScriptedModel([_make_completion("hello")]),
+        token_limit=200,
+        summarize_threshold=10,
+        agent_hooks=create_agent_hooks_config([_DenySummarizer()]),
+        step_timeout=None,
+    )
+    with pytest.raises(InterceptionBlocked) as exc_info:
+        agent.step("word " * 15)
+    assert exc_info.value.result.verdict.reason == "auto_summary_blocked"
+
+    # Host-owned config refuses summarization fail-closed instead of bypassing.
+    em = InterceptionEmitter().register(_RecordingInterceptor())
+    b = AgentContextBuilder(
+        agent_id="host-a", framework="camel-ai", session_id="s-host"
+    )
+    host_agent = ChatAgent(
+        model=ScriptedModel([_make_completion("ok")]),
+        agent_hooks=create_agent_hooks_config_from_emitter(em, b),
+        step_timeout=None,
+    )
+    host_agent.step("content to summarize")
+    with pytest.raises(RuntimeError, match="host-owned AgentHooksConfig"):
+        host_agent.summarize()
+
+
+@_needs_agent_hooks
+def test_model_manager_preselects_backend_before_pre_model_call() -> None:
+    seen = _RecordingInterceptor()
+    m1 = ScriptedModel([_make_completion("from-m1")])
+    m1.model_type = ModelType.GPT_4O_MINI
+    m2 = ScriptedModel([_make_completion("from-m2")])
+    m2.model_type = ModelType.GPT_4O
+
+    models: List[BaseModelBackend] = [m1, m2]
+    agent = ChatAgent(
+        model=models,
+        scheduling_strategy="round_robin",
+        agent_hooks=create_agent_hooks_config([seen]),
+        step_timeout=None,
+    )
+    assert agent.step("turn 1").msg.content == "from-m1"
+    assert agent.step("turn 2").msg.content == "from-m2"
+    pre_models = [
+        c["model"]["id"]
+        for c in seen.contexts
+        if c["interception_point"] == "pre_model_call"
+    ]
+    assert pre_models == [str(ModelType.GPT_4O_MINI), str(ModelType.GPT_4O)]
+
+
+@_needs_agent_hooks
+def test_stream_manager_and_denied_args_and_duplicate_tool_ids() -> None:
+    from agent_hooks import ALLOW, HostRegistry, HostSurface, Verdict
+
+    # 1. Context-manager stream (ChatCompletionStreamManager shape).
+    class _FakeSyncStreamManager:
+        def __init__(self, comp: ChatCompletion) -> None:
+            self._comp = comp
+
+        def __enter__(self) -> "_FakeSyncStreamManager":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def __iter__(self):
+            yield _make_chunk("stream-mgr-ok", finish_reason="stop")
+
+        def get_final_completion(self) -> ChatCompletion:
+            return self._comp
+
+    class _StreamManagerModel(ScriptedModel):
+        def _run(self, messages, response_format=None, tools=None):
+            return _FakeSyncStreamManager(_make_completion("stream-mgr-ok"))
+
+    sm_agent = ChatAgent(
+        model=_StreamManagerModel([], stream=True),
+        agent_hooks=create_agent_hooks_config([_RecordingInterceptor()]),
+        step_timeout=None,
+    )
+    parts = [c.msg.content for c in sm_agent.step("hello")]
+    assert parts == ["stream-mgr-ok"]
+
+    # 2. Denied pre_tool_call args must not leak into history, and duplicate
+    #    tool_call_ids must both be preserved positionally.
+    def echo(v: str) -> str:
+        """Echo value."""
+        return f"echo:{v}"
+
+    class _BlockSecretArg:
+        def intercept(self, ctx: Dict[str, Any]) -> Verdict:
+            if (
+                ctx["interception_point"] == "pre_tool_call"
+                and ctx["tool_call"]["args"].get("v") == "DENIED_SECRET"
+            ):
+                return Verdict.deny(reason="secret_arg")
+            return ALLOW
+
+    dup_model = ScriptedModel(
+        [
+            _make_completion(
+                content="",
+                tool_calls=[
+                    {"id": "dup_id", "name": "echo", "args": {"v": "ok1"}},
+                    {
+                        "id": "dup_id",
+                        "name": "echo",
+                        "args": {"v": "DENIED_SECRET"},
+                    },
+                ],
+                finish_reason="tool_calls",
+            ),
+            _make_completion("done"),
+        ]
+    )
+    dup_agent = ChatAgent(
+        model=dup_model,
+        tools=[echo],
+        agent_hooks=create_agent_hooks_config([_BlockSecretArg()]),
+        step_timeout=None,
+    )
+    assert dup_agent.step("run both").msg.content == "done"
+    history_json = json.dumps(dup_agent.chat_history)
+    assert "echo:ok1" in history_json
+    assert "DENIED_SECRET" not in history_json
+    assert BLOCKED_TOOL_CALL_MESSAGE in history_json
+
+    # 3. Empty InterceptorBinding.at and mismatched caller registry rejected.
+    with pytest.raises(ValueError, match="at least one"):
+        create_agent_hooks_config(
+            [InterceptorBinding(_RecordingInterceptor(), at=())]
+        )
+    bad_registry = HostRegistry(
+        surface=HostSurface(
+            tool_seam_host_error="continue", streams_unbuffered=True
+        )
+    )
+    with pytest.raises(ValueError, match="tool_seam_host_error"):
+        create_agent_hooks_config_from_declaration(
+            {"declaration": "agent-hooks-declaration/1.0", "bindings": []},
+            registry=bad_registry,
+        )
+    assert _live_hook_threads() == []
+
+
 # ---------------------------------------------------------------------------
 # 8. Real agent-control-spec 0.4.0b2 interop test
 # ---------------------------------------------------------------------------
