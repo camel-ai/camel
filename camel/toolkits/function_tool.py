@@ -414,8 +414,7 @@ def sanitize_and_enforce_required(parameters_dict):
                     # Field already has anyOf
                     any_of_types = field_schema['anyOf']
                     has_null_type = any(
-                        isinstance(item, dict)
-                        and item.get('type') == 'null'
+                        isinstance(item, dict) and item.get('type') == 'null'
                         for item in any_of_types
                     )
                     if not has_null_type:

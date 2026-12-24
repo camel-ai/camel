@@ -239,6 +239,9 @@ class _OptionalRefConfig(BaseModel):
     name: str
 
 
+_DEFAULT_OPTIONAL_REF_CONFIG = _OptionalRefConfig(name="default")
+
+
 class _OptionalRefPriority(Enum):
     LOW = "low"
     HIGH = "high"
@@ -247,7 +250,7 @@ class _OptionalRefPriority(Enum):
 def _function_with_optional_ref_params(
     required_config: _OptionalRefConfig,
     required_priority: _OptionalRefPriority,
-    optional_config: _OptionalRefConfig = _OptionalRefConfig(name="default"),
+    optional_config: _OptionalRefConfig = _DEFAULT_OPTIONAL_REF_CONFIG,
     optional_priority: _OptionalRefPriority = _OptionalRefPriority.LOW,
 ) -> str:
     """Test function with required and optional model/enum parameters.
