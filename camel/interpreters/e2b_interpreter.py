@@ -18,6 +18,7 @@ from camel.interpreters.base import BaseInterpreter
 from camel.interpreters.interpreter_error import InterpreterError
 from camel.logger import get_logger
 from camel.utils import api_keys_required, dependencies_required
+from camel.utils.commons import console_lock
 
 logger = get_logger(__name__)
 
@@ -134,21 +135,26 @@ class E2BInterpreter(BaseInterpreter):
             )
         # Print code for security checking
         if self.require_confirm:
-            logger.info(
-                f"The following {code_type} code will run on your "
-                f"e2b sandbox: {code}"
-            )
-            while True:
-                choice = input("Running code? [Y/n]:").lower()
-                if choice in ["y", "yes", "ye"]:
-                    break
-                elif choice not in ["no", "n"]:
-                    continue
-                raise InterpreterError(
-                    "Execution halted: User opted not to run the code. "
-                    "This choice stops the current operation and any "
-                    "further code execution."
+            with console_lock:
+                logger.info(
+                    f"The following {code_type} code will run on your "
+                    f"e2b sandbox: {code}"
                 )
+                print(
+                    f"The following {code_type} code will run on your "
+                    f"e2b sandbox: {code}"
+                )
+                while True:
+                    choice = input("Running code? [Y/n]:").lower()
+                    if choice in ["y", "yes", "ye"]:
+                        break
+                    elif choice not in ["no", "n"]:
+                        continue
+                    raise InterpreterError(
+                        "Execution halted: User opted not to run the code. "
+                        "This choice stops the current operation and any "
+                        "further code execution."
+                    )
 
         if self._CODE_TYPE_MAPPING[code_type] is None:
             execution = self._sandbox.run_code(code)

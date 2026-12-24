@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Dict, List, Optional
 
 from camel.interpreters.base import BaseInterpreter
 from camel.interpreters.interpreter_error import InterpreterError
+from camel.utils.commons import console_lock
 
 
 class InternalPythonInterpreter(BaseInterpreter):
@@ -669,21 +670,22 @@ class InternalPythonInterpreter(BaseInterpreter):
 
     def _confirm_execution(self, command: str) -> None:
         r"""Prompt the user before executing a local shell command."""
-        while True:
-            choice = (
-                input(
-                    "The following shell command will run on your "
-                    f"computer: {command}\nRunning command? [y/N]:"
+        with console_lock:
+            while True:
+                choice = (
+                    input(
+                        "The following shell command will run on your "
+                        f"computer: {command}\nRunning command? [y/N]:"
+                    )
+                    .lower()
+                    .strip()
                 )
-                .lower()
-                .strip()
-            )
-            if choice in ["y", "yes", "ye"]:
-                return
-            if choice in ["no", "n", ""]:
-                raise InterpreterError(
-                    "Execution halted: User opted not to run the "
-                    "command. This choice stops the current operation "
-                    "and any further command execution."
-                )
-            print("Please enter 'y' or 'n'.")
+                if choice in ["y", "yes", "ye"]:
+                    return
+                if choice in ["no", "n", ""]:
+                    raise InterpreterError(
+                        "Execution halted: User opted not to run the "
+                        "command. This choice stops the current operation "
+                        "and any further command execution."
+                    )
+                print("Please enter 'y' or 'n'.")
