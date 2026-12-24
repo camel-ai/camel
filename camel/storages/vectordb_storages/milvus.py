@@ -271,7 +271,7 @@ class MilvusStorage(BaseVectorStorage):
                 "id": record.id,
                 "payload": record.payload
                 if record.payload is not None
-                else '',
+                else {},
                 "vector": record.vector,
             }
             validated_data.append(record_dict)
@@ -370,7 +370,8 @@ class MilvusStorage(BaseVectorStorage):
                     VectorDBQueryResult.create(
                         similarity=point['distance'],
                         id=str(point['id']),
-                        payload=(point['entity'].get('payload')),
+                        # older versions stored '' for a missing payload
+                        payload=point['entity'].get('payload') or {},
                         vector=point['entity'].get('vector'),
                     )
                 )
