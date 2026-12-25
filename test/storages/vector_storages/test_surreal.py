@@ -50,7 +50,18 @@ def storage():
         yield storage, mock_db
 
 
-def test_add(storage):
+@pytest.fixture
+def fake_record_id():
+    r"""Make RecordID(table, id) return a comparable (table, id) tuple."""
+    with patch.object(
+        sys.modules['surrealdb.data.types.record_id'],
+        "RecordID",
+        side_effect=lambda table, id_: (table, id_),
+    ):
+        yield
+
+
+def test_add(storage, fake_record_id):
     storage_instance, mock_db = storage
     vec1 = VectorRecord(vector=[0.1, 0.2, 0.3], payload={"name": "test_1"})
     vec2 = VectorRecord(vector=[0.4, 0.5, 0.6], payload={"name": "test_2"})
@@ -59,12 +70,23 @@ def test_add(storage):
     assert mock_db.create.call_count == 2
 
     mock_db.create.assert_any_call(
-        storage_instance.table,
+        (storage_instance.table, vec1.id),
         {"payload": {"name": "test_1"}, "embedding": [0.1, 0.2, 0.3]},
     )
     mock_db.create.assert_any_call(
-        storage_instance.table,
+        (storage_instance.table, vec2.id),
         {"payload": {"name": "test_2"}, "embedding": [0.4, 0.5, 0.6]},
+    )
+
+
+def test_add_uses_supplied_id(storage, fake_record_id):
+    storage_instance, mock_db = storage
+
+    storage_instance.add([VectorRecord(id="my-id", vector=[0.1, 0.2, 0.3])])
+
+    mock_db.create.assert_called_once_with(
+        (storage_instance.table, "my-id"),
+        {"payload": {}, "embedding": [0.1, 0.2, 0.3]},
     )
 
 
