@@ -3546,7 +3546,8 @@ class ChatAgent(BaseAgent):
                     # host_error, commit already-completed approved pairs first
                     # so side effects are not erased from memory.
                     effective_external: List[ToolCallRequest] = []
-                    pending_tool_commits: List[Tuple[Any, ...]] = []
+                    denied_external_commits: List[Tuple[Any, ...]] = []
+                    completed_internal_commits: List[Tuple[Any, ...]] = []
                     staged_secure: List[Tuple[str, Any]] = []
                     effective_by_pos: Dict[int, ToolCallRequest] = {}
                     completed_internal_reqs: List[ToolCallRequest] = []
@@ -3577,7 +3578,7 @@ class ChatAgent(BaseAgent):
                         if allowed:
                             effective_external.append(eff_req)
                         else:
-                            pending_tool_commits.append(
+                            denied_external_commits.append(
                                 (
                                     eff_req.tool_name,
                                     eff_req.args,
@@ -3609,20 +3610,23 @@ class ChatAgent(BaseAgent):
                             )
                             effective_by_pos[pos] = eff_req
                             completed_internal_reqs.append(eff_req)
-                            pending_tool_commits.append(commit_tuple)
+                            completed_internal_commits.append(commit_tuple)
                             if secure_entry is not None:
                                 staged_secure.append(secure_entry)
                     except Exception:
                         if completed_internal_reqs:
                             self._commit_governed_tool_batch(
                                 completed_internal_reqs,
-                                pending_tool_commits,
+                                completed_internal_commits,
                                 staged_secure,
                                 content=response_content,
                                 tool_call_records=tool_call_records,
                             )
                         raise
 
+                    pending_tool_commits = (
+                        denied_external_commits + completed_internal_commits
+                    )
                     effective_all_requests = [
                         effective_by_pos[pos]
                         for pos in range(len(tool_call_requests))
@@ -4106,7 +4110,8 @@ class ChatAgent(BaseAgent):
 
                 if hooks_session is not None:
                     effective_external: List[ToolCallRequest] = []
-                    pending_tool_commits: List[Tuple[Any, ...]] = []
+                    denied_external_commits: List[Tuple[Any, ...]] = []
+                    completed_internal_commits: List[Tuple[Any, ...]] = []
                     staged_secure: List[Tuple[str, Any]] = []
                     effective_by_pos: Dict[int, ToolCallRequest] = {}
                     completed_internal_reqs: List[ToolCallRequest] = []
@@ -4139,7 +4144,7 @@ class ChatAgent(BaseAgent):
                         if allowed:
                             effective_external.append(eff_req)
                         else:
-                            pending_tool_commits.append(
+                            denied_external_commits.append(
                                 (
                                     eff_req.tool_name,
                                     eff_req.args,
@@ -4175,20 +4180,23 @@ class ChatAgent(BaseAgent):
                             )
                             effective_by_pos[pos] = eff_req
                             completed_internal_reqs.append(eff_req)
-                            pending_tool_commits.append(commit_tuple)
+                            completed_internal_commits.append(commit_tuple)
                             if secure_entry is not None:
                                 staged_secure.append(secure_entry)
                     except Exception:
                         if completed_internal_reqs:
                             self._commit_governed_tool_batch(
                                 completed_internal_reqs,
-                                pending_tool_commits,
+                                completed_internal_commits,
                                 staged_secure,
                                 content=response_content,
                                 tool_call_records=tool_call_records,
                             )
                         raise
 
+                    pending_tool_commits = (
+                        denied_external_commits + completed_internal_commits
+                    )
                     effective_all_requests = [
                         effective_by_pos[pos]
                         for pos in range(len(tool_call_requests))
@@ -4521,6 +4529,7 @@ class ChatAgent(BaseAgent):
         last_error = None
 
         for attempt in range(self.retry_attempts):
+            model_invoked = False
             try:
                 if hooks_session is not None:
                     # Select the exact backend BEFORE pre_model_call so model
@@ -4536,6 +4545,7 @@ class ChatAgent(BaseAgent):
                         openai_messages=openai_messages,
                         tool_schemas=tool_schemas,
                     )
+                    model_invoked = True
                     response = selected_backend.run(
                         effective_messages,
                         response_format,
@@ -4553,11 +4563,20 @@ class ChatAgent(BaseAgent):
                 last_error = e
                 if (
                     hooks_session is not None
+                    and model_invoked
                     and self.model_backend.scheduling_strategy
                     == self.model_backend.always_first
                 ):
                     self.model_backend.scheduling_strategy = (
                         self.model_backend.round_robin
+                    )
+                    logger.warning(
+                        "The scheduling strategy has been changed to "
+                        "'round_robin'"
+                    )
+                    # Skip the failed first backend, matching ModelManager.run.
+                    self.model_backend.current_model = (
+                        self.model_backend.scheduling_strategy()
                     )
                 if attempt < self.retry_attempts - 1:
                     delay = min(self.retry_delay * (2**attempt), 60.0)
@@ -4573,6 +4592,23 @@ class ChatAgent(BaseAgent):
                         f"{self.retry_attempts} attempts"
                     )
             except Exception:
+                if (
+                    hooks_session is not None
+                    and model_invoked
+                    and self.model_backend.scheduling_strategy
+                    == self.model_backend.always_first
+                ):
+                    self.model_backend.scheduling_strategy = (
+                        self.model_backend.round_robin
+                    )
+                    logger.warning(
+                        "The scheduling strategy has been changed to "
+                        "'round_robin'"
+                    )
+                    # Skip the failed first backend, matching ModelManager.run.
+                    self.model_backend.current_model = (
+                        self.model_backend.scheduling_strategy()
+                    )
                 logger.error(
                     f"Model error: {selected_model_id}",
                 )
@@ -4661,6 +4697,7 @@ class ChatAgent(BaseAgent):
         last_error = None
 
         for attempt in range(self.retry_attempts):
+            model_invoked = False
             try:
                 if hooks_session is not None:
                     async with self.model_backend.lock:
@@ -4677,6 +4714,7 @@ class ChatAgent(BaseAgent):
                         openai_messages=openai_messages,
                         tool_schemas=tool_schemas,
                     )
+                    model_invoked = True
                     response = await selected_backend.arun(
                         effective_messages,
                         response_format,
@@ -4694,12 +4732,22 @@ class ChatAgent(BaseAgent):
                 last_error = e
                 if (
                     hooks_session is not None
+                    and model_invoked
                     and self.model_backend.scheduling_strategy
                     == self.model_backend.always_first
                 ):
                     self.model_backend.scheduling_strategy = (
                         self.model_backend.round_robin
                     )
+                    logger.warning(
+                        "The scheduling strategy has been changed to "
+                        "'round_robin'"
+                    )
+                    async with self.model_backend.lock:
+                        # Skip failed backend, matching ModelManager.arun.
+                        self.model_backend.current_model = (
+                            self.model_backend.scheduling_strategy()
+                        )
                 if attempt < self.retry_attempts - 1:
                     delay = min(self.retry_delay * (2**attempt), 60.0)
                     delay = random.uniform(0, delay)  # Add jitter
@@ -4715,6 +4763,24 @@ class ChatAgent(BaseAgent):
                         f"{self.retry_attempts} attempts"
                     )
             except Exception:
+                if (
+                    hooks_session is not None
+                    and model_invoked
+                    and self.model_backend.scheduling_strategy
+                    == self.model_backend.always_first
+                ):
+                    self.model_backend.scheduling_strategy = (
+                        self.model_backend.round_robin
+                    )
+                    logger.warning(
+                        "The scheduling strategy has been changed to "
+                        "'round_robin'"
+                    )
+                    async with self.model_backend.lock:
+                        # Skip failed backend, matching ModelManager.arun.
+                        self.model_backend.current_model = (
+                            self.model_backend.scheduling_strategy()
+                        )
                 logger.error(
                     f"Model error: {selected_model_id}",
                     exc_info=True,

@@ -1719,6 +1719,151 @@ def test_stream_manager_and_denied_args_and_duplicate_tool_ids() -> None:
     assert _live_hook_threads() == []
 
 
+@_needs_agent_hooks
+@pytest.mark.asyncio
+async def test_always_first_fallback_on_non_rate_limit_error() -> None:
+    from agent_hooks import ALLOW, InterceptionBlocked, Verdict
+
+    class _FailingModel(ScriptedModel):
+        def _run(self, messages, response_format=None, tools=None):
+            raise RuntimeError("primary backend unavailable")
+
+        async def _arun(self, messages, response_format=None, tools=None):
+            raise RuntimeError("primary backend unavailable")
+
+    # Sync: non-rate-limit error switches always_first -> round_robin and
+    # skips the broken primary so the next step reaches the healthy fallback.
+    bad_sync = _FailingModel([])
+    bad_sync.model_type = ModelType.GPT_4O_MINI
+    good_sync = ScriptedModel([_make_completion("sync-fallback-ok")])
+    good_sync.model_type = ModelType.GPT_4O
+    sync_models: List[BaseModelBackend] = [bad_sync, good_sync]
+    sync_agent = ChatAgent(
+        model=sync_models,
+        scheduling_strategy="always_first",
+        agent_hooks=create_agent_hooks_config([_RecordingInterceptor()]),
+        step_timeout=None,
+    )
+    with pytest.raises(RuntimeError, match="primary backend unavailable"):
+        sync_agent.step("first")
+    assert sync_agent.step("second").msg.content == "sync-fallback-ok"
+
+    # Async: identical fallback parity.
+    bad_async = _FailingModel([])
+    bad_async.model_type = ModelType.GPT_4O_MINI
+    good_async = ScriptedModel([_make_completion("async-fallback-ok")])
+    good_async.model_type = ModelType.GPT_4O
+    async_models: List[BaseModelBackend] = [bad_async, good_async]
+    async_agent = ChatAgent(
+        model=async_models,
+        scheduling_strategy="always_first",
+        agent_hooks=create_agent_hooks_config([_RecordingInterceptor()]),
+        step_timeout=None,
+    )
+    with pytest.raises(RuntimeError, match="primary backend unavailable"):
+        await async_agent.astep("first")
+    assert (await async_agent.astep("second")).msg.content == (
+        "async-fallback-ok"
+    )
+
+    # Policy deny at pre_model_call must NOT switch scheduling_strategy.
+    class _DenyOnce:
+        def intercept(self, ctx: Dict[str, Any]) -> Verdict:
+            if ctx["interception_point"] == "pre_model_call":
+                return Verdict.deny(reason="policy_denied")
+            return ALLOW
+
+    m_primary = ScriptedModel([_make_completion("primary")])
+    m_backup = ScriptedModel([_make_completion("backup")])
+    deny_models: List[BaseModelBackend] = [m_primary, m_backup]
+    deny_agent = ChatAgent(
+        model=deny_models,
+        scheduling_strategy="always_first",
+        agent_hooks=create_agent_hooks_config([_DenyOnce()]),
+        step_timeout=None,
+    )
+    with pytest.raises(InterceptionBlocked):
+        deny_agent.step("blocked")
+    assert (
+        deny_agent.model_backend.scheduling_strategy
+        == deny_agent.model_backend.always_first
+    )
+
+
+@_needs_agent_hooks
+@pytest.mark.asyncio
+async def test_partial_tool_commit_excludes_denied_external() -> None:
+    from agent_hooks import ALLOW, InterceptionBlocked, Verdict
+
+    def ext_denied(x: str) -> str:
+        """External tool denied by policy."""
+        return x
+
+    def ok_tool(v: str) -> str:
+        """Internal tool that succeeds."""
+        return f"ok:{v}"
+
+    def crash_tool(v: str) -> str:
+        """Internal tool whose hook crashes."""
+        return v
+
+    class _MixedBatchGuard:
+        def intercept(self, ctx: Dict[str, Any]) -> Verdict:
+            if ctx["interception_point"] == "pre_tool_call":
+                name = ctx["tool_call"]["name"]
+                if name == "ext_denied":
+                    return Verdict.deny(reason="external_forbidden")
+                if name == "crash_tool":
+                    raise RuntimeError("hook_boom")
+            return ALLOW
+
+    def _assert_no_orphan_tool_results(agent: ChatAgent) -> None:
+        assistant_call_ids: List[str] = []
+        tool_result_ids: List[str] = []
+        for msg in agent.chat_history:
+            raw_tcs = msg.get("tool_calls")
+            if isinstance(raw_tcs, list):
+                for tc in raw_tcs:
+                    if isinstance(tc, dict):
+                        assistant_call_ids.append(str(tc["id"]))
+            if msg.get("role") == "tool":
+                tool_result_ids.append(str(msg.get("tool_call_id")))
+        assert assistant_call_ids == ["id_ok"]
+        assert tool_result_ids == ["id_ok"]
+
+    batch_completion = _make_completion(
+        content="",
+        tool_calls=[
+            {"id": "id_ext", "name": "ext_denied", "args": {"x": "bad"}},
+            {"id": "id_ok", "name": "ok_tool", "args": {"v": "1"}},
+            {"id": "id_crash", "name": "crash_tool", "args": {"v": "2"}},
+        ],
+        finish_reason="tool_calls",
+    )
+
+    sync_agent = ChatAgent(
+        model=ScriptedModel([batch_completion]),
+        tools=[ok_tool, crash_tool],
+        external_tools=[ext_denied],
+        agent_hooks=create_agent_hooks_config([_MixedBatchGuard()]),
+        step_timeout=None,
+    )
+    with pytest.raises(InterceptionBlocked):
+        sync_agent.step("mixed sync")
+    _assert_no_orphan_tool_results(sync_agent)
+
+    async_agent = ChatAgent(
+        model=ScriptedModel([batch_completion]),
+        tools=[ok_tool, crash_tool],
+        external_tools=[ext_denied],
+        agent_hooks=create_agent_hooks_config([_MixedBatchGuard()]),
+        step_timeout=None,
+    )
+    with pytest.raises(InterceptionBlocked):
+        await async_agent.astep("mixed async")
+    _assert_no_orphan_tool_results(async_agent)
+
+
 # ---------------------------------------------------------------------------
 # 8. Real agent-control-spec 0.4.0b2 interop test
 # ---------------------------------------------------------------------------
