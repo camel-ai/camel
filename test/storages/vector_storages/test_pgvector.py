@@ -162,3 +162,30 @@ def test_pgvector_empty_add_delete(mock_pgvector_conn):
         storage.delete([])
         # Should not call execute for empty add/delete
         assert not mock_cursor.execute.called
+
+
+@pytest.mark.parametrize(
+    ("distance", "expected_opclass"),
+    [
+        (VectorDistance.COSINE, "vector_cosine_ops"),
+        (VectorDistance.EUCLIDEAN, "vector_l2_ops"),
+        (VectorDistance.DOT, "vector_ip_ops"),
+    ],
+)
+def test_pgvector_ensure_index_opclass(
+    mock_pgvector_conn, distance, expected_opclass
+):
+    mock_conn, mock_cursor = mock_pgvector_conn
+    with (
+        patch("psycopg.connect", return_value=mock_conn),
+        patch("pgvector.psycopg.register_vector"),
+    ):
+        PgVectorStorage(
+            4,
+            {"host": "localhost"},
+            table_name="test_vectors",
+            distance=distance,
+        )
+        index_sql = mock_cursor.execute.call_args_list[1].args[0]
+        rendered = index_sql.as_string(None)
+        assert expected_opclass in rendered
