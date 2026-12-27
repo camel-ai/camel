@@ -342,3 +342,135 @@ def test_faiss_storage_readd_existing_id_persists_across_save_load(tmp_path):
     b_results = loaded.query(VectorDBQuery(query_vector=b.vector, top_k=1))
     assert b_results[0].record.id == "b"
     assert b_results[0].similarity == pytest.approx(1.0, abs=1e-5)
+
+
+def _record(record_id, values, version=1):
+    return VectorRecord(
+        id=record_id, vector=values, payload={"version": version}
+    )
+
+
+def _assert_consistent(storage, expected):
+    assert storage._index.ntotal == len(expected)
+    assert set(storage._id_to_index) == set(expected)
+    assert set(storage._payloads) == set(expected)
+    assert set(storage._vectors) == set(expected)
+    for record_id, idx in storage._id_to_index.items():
+        assert storage._index_to_id[idx] == record_id
+    for record_id, version in expected.items():
+        assert storage._payloads[record_id] == {"version": version}
+
+
+def test_faiss_storage_ivf_duplicate_only_batch():
+    storage = FaissStorage(vector_dim=2, index_type="IVFFlat", nlist=1)
+    storage.add(
+        [
+            _record("a", [1.0, 0.0], 1),
+            _record("a", [0.0, 1.0], 2),
+        ]
+    )
+
+    assert storage._index.is_trained
+    _assert_consistent(storage, {"a": 2})
+    results = storage.query(VectorDBQuery(query_vector=[0.0, 1.0], top_k=1))
+    assert results[0].record.id == "a"
+    assert results[0].similarity == pytest.approx(1.0, abs=1e-5)
+
+
+def test_faiss_storage_ivf_duplicates_with_unique_count_equal_to_nlist():
+    storage = FaissStorage(vector_dim=2, index_type="IVFFlat", nlist=2)
+    storage.add(
+        [
+            _record("a", [1.0, 0.0], 1),
+            _record("b", [0.0, 1.0], 1),
+            _record("a", [-1.0, 0.0], 2),
+        ]
+    )
+
+    assert storage._index.is_trained
+    _assert_consistent(storage, {"a": 2, "b": 1})
+
+
+@pytest.mark.parametrize("index_type", ["Flat", "IVFFlat", "HNSW"])
+def test_faiss_storage_invalid_replacement_preserves_existing_data(
+    tmp_path, index_type
+):
+    kwargs = dict(
+        vector_dim=4,
+        index_type=index_type,
+        nlist=1,
+        collection_name="invalid_replacement",
+        storage_path=str(tmp_path),
+    )
+    storage = FaissStorage(**kwargs)
+    storage.add([_record("a", [1.0, 0.0, 0.0, 0.0], 1)])
+
+    with patch.object(storage, "_save_to_disk") as save:
+        with pytest.raises(RuntimeError, match="dim mismatch"):
+            storage.add(
+                [
+                    _record("b", [0.0, 0.0, 1.0, 0.0], 1),
+                    _record("a", [1.0, 0.0], 2),
+                ]
+            )
+        save.assert_not_called()
+
+    _assert_consistent(storage, {"a": 1})
+    loaded = FaissStorage(**kwargs)
+    _assert_consistent(loaded, {"a": 1})
+    results = loaded.query(
+        VectorDBQuery(query_vector=[1.0, 0.0, 0.0, 0.0], top_k=1)
+    )
+    assert results[0].record.id == "a"
+    assert results[0].similarity == pytest.approx(1.0, abs=1e-5)
+
+
+@pytest.mark.parametrize("replace_all", [False, True])
+def test_faiss_storage_ivf_replace_records_at_nlist(tmp_path, replace_all):
+    storage = FaissStorage(
+        vector_dim=2,
+        index_type="IVFFlat",
+        nlist=2,
+        collection_name="ivf_replace",
+        storage_path=str(tmp_path),
+    )
+    storage.add(
+        [
+            _record("a", [1.0, 0.0], 1),
+            _record("b", [0.0, 1.0], 1),
+        ]
+    )
+    updates = [_record("a", [-1.0, 0.0], 2)]
+    if replace_all:
+        updates.append(_record("b", [0.0, -1.0], 2))
+
+    with patch.object(
+        storage, "_save_to_disk", wraps=storage._save_to_disk
+    ) as save:
+        storage.add(updates)
+        assert save.call_count == 1
+
+    expected = {"a": 2, "b": 2 if replace_all else 1}
+    _assert_consistent(storage, expected)
+    loaded = FaissStorage(
+        vector_dim=2,
+        index_type="IVFFlat",
+        nlist=2,
+        collection_name="ivf_replace",
+        storage_path=str(tmp_path),
+    )
+    _assert_consistent(loaded, expected)
+
+
+def test_faiss_storage_duplicate_batch_saves_once():
+    storage = FaissStorage(vector_dim=2)
+    with patch.object(storage, "_save_to_disk") as save:
+        storage.add(
+            [
+                _record("a", [1.0, 0.0], 1),
+                _record("b", [0.0, 1.0], 1),
+                _record("a", [-1.0, 0.0], 2),
+            ]
+        )
+        assert save.call_count == 1
+    _assert_consistent(storage, {"a": 2, "b": 1})
