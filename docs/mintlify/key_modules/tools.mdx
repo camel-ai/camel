@@ -121,6 +121,7 @@ CAMEL provides a variety of built-in toolkits that you can use right away. Here'
 | GoogleCalendarToolkit  | A toolkit for creating events, retrieving events, updating events, and deleting events from a Google Calendar                                                                 |
 | GoogleMapsToolkit      | A toolkit for accessing Google Maps services, including address validation, elevation data, and timezone information.                                                         |
 | GoogleScholarToolkit   | A toolkit for retrieving information about authors and their publications from Google Scholar.                                                                                |
+| GradesToolkit          | A toolkit for the Grades.com Reviews API, including searching customer reviews of businesses, review summaries, reply drafts and review request emails.                       |
 | HumanToolkit           | A toolkit for facilitating human-in-the-loop interactions and feedback in AI systems.                                                                                         |
 | ImageAnalysisToolkit   | A toolkit for comprehensive image analysis and understanding using vision-capable language models.                                                                            |
 | IMAPMailToolkit        | A toolkit for IMAP email operations to spring agents into email action                                                                                                        |
