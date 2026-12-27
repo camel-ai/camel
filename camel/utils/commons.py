@@ -341,6 +341,7 @@ def api_keys_required(
                     'XAI_API_KEY': "https://docs.x.ai/docs/overview",
                     'AVIAN_API_KEY': "https://avian.io",
                     'ORCAROUTER_API_KEY': "https://www.orcarouter.ai/",
+                    'AINESTRA_API_KEY': "https://ainestracloud.com/",
                     'QUERIT_API_KEY': "https://www.querit.ai/en/dashboard/home",
                     'PERPLEXITY_API_KEY': "https://www.perplexity.ai/account/api",
                     'TELEGRAM_TOKEN': 'https://t.me/BotFather',

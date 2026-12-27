@@ -13,6 +13,7 @@
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 from .aihubmix_model import AihubMixModel
 from .aiml_model import AIMLModel
+from .ainestra_model import AinestraModel
 from .amd_model import AMDModel
 from .anthropic_model import AnthropicModel
 from .atlascloud_model import AtlasCloudModel
@@ -73,6 +74,7 @@ __all__ = [
     'AWSBedrockConverseModel',
     'AWSBedrockModel',
     'AihubMixModel',
+    'AinestraModel',
     'AnthropicModel',
     'AtlasCloudModel',
     'AvianModel',

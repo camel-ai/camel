@@ -184,6 +184,13 @@ class ModelType(UnifiedModelType, Enum):
     ORCAROUTER_GEMINI_3_FLASH_PREVIEW = "google/gemini-3-flash-preview"
     ORCAROUTER_GROK_4_3 = "grok/grok-4.3"
 
+    # Ainestra Cloud models (multi-group `<route_slug>/<model>` routing)
+    AINESTRA_GPT_6_3_ASTRA = "chatgpt-plus/gpt-6.3-astra"
+    AINESTRA_DEEPSEEK_V4_1_FLASH = "deepseek-flash/deepseek-v4.1-flash"
+    AINESTRA_GLM_5_4 = "glm/glm-5.4"
+    AINESTRA_KIMI_K3_1_PRO = "kimi-k3/kimi-k3.1-pro"
+    AINESTRA_GROK_4_7 = "grok/grok-4.7-build-fast"
+
     # LMStudio models
     LMSTUDIO_GEMMA_3_1B = "gemma-3-1b"
     LMSTUDIO_GEMMA_3_4B = "gemma-3-4b"
@@ -620,6 +627,7 @@ class ModelType(UnifiedModelType, Enum):
                 self.is_cerebras,
                 self.is_openrouter,
                 self.is_orcarouter,
+                self.is_ainestra,
                 self.is_lmstudio,
                 self.is_sglang,
                 self.is_moonshot,
@@ -873,6 +881,17 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.ORCAROUTER_CLAUDE_OPUS_4_7,
             ModelType.ORCAROUTER_GEMINI_3_FLASH_PREVIEW,
             ModelType.ORCAROUTER_GROK_4_3,
+        }
+
+    @property
+    def is_ainestra(self) -> bool:
+        r"""Returns whether this type of models is served by Ainestra Cloud."""
+        return self in {
+            ModelType.AINESTRA_GPT_6_3_ASTRA,
+            ModelType.AINESTRA_DEEPSEEK_V4_1_FLASH,
+            ModelType.AINESTRA_GLM_5_4,
+            ModelType.AINESTRA_KIMI_K3_1_PRO,
+            ModelType.AINESTRA_GROK_4_7,
         }
 
     @property
@@ -1745,6 +1764,7 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.NOVITA_LLAMA_4_MAVERICK_17B,
             ModelType.AVIAN_MINIMAX_M2_5,
             ModelType.ORCAROUTER_GEMINI_3_FLASH_PREVIEW,
+            ModelType.AINESTRA_DEEPSEEK_V4_1_FLASH,
         }:
             return 1_048_576
         elif self in {
@@ -1763,6 +1783,10 @@ class ModelType(UnifiedModelType, Enum):
             ModelType.MINIMAX_M3,
             ModelType.ORCAROUTER_CLAUDE_OPUS_4_7,
             ModelType.ORCAROUTER_GROK_4_3,
+            ModelType.AINESTRA_GPT_6_3_ASTRA,
+            ModelType.AINESTRA_GLM_5_4,
+            ModelType.AINESTRA_KIMI_K3_1_PRO,
+            ModelType.AINESTRA_GROK_4_7,
         }:
             return 1_000_000
         elif self in {
@@ -1982,6 +2006,7 @@ class ModelPlatformType(Enum):
     COMETAPI = "cometapi"
     OPENROUTER = "openrouter"
     ORCAROUTER = "orcarouter"
+    AINESTRA = "ainestra"
     OLLAMA = "ollama"
     LITELLM = "litellm"
     LMSTUDIO = "lmstudio"
@@ -2066,6 +2091,11 @@ class ModelPlatformType(Enum):
     def is_orcarouter(self) -> bool:
         r"""Returns whether this platform is orcarouter."""
         return self is ModelPlatformType.ORCAROUTER
+
+    @property
+    def is_ainestra(self) -> bool:
+        r"""Returns whether this platform is ainestra."""
+        return self is ModelPlatformType.AINESTRA
 
     @property
     def is_lmstudio(self) -> bool:

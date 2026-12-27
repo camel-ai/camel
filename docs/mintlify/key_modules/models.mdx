@@ -68,6 +68,7 @@ CAMEL supports a wide range of models, including [OpenAI’s GPT series](https:/
 | **Nebius**       | [supported models](https://tokenfactory.nebius.com/model-catalog.md) |
 | **OpenRouter**   | [supported models](https://openrouter.ai/models) |
 | **OrcaRouter**   | [supported models](https://www.orcarouter.ai/models) |
+| **Ainestra Cloud** | [supported models](https://ainestracloud.com/models/) |
 | **PPIO**         | [supported models](https://ppio.com/model-api/console) |
 | **LiteLLM**      | [supported models](https://docs.litellm.ai/docs/providers) |
 | **OpenAI Compatible** | custom OpenAI-compatible endpoints via `OPENAI_COMPATIBLE_MODEL` |
@@ -428,6 +429,47 @@ Integrate your favorite models into CAMEL-AI with straightforward Python calls. 
   ```
 
   **Available Models:** View the full list of models available through OpenRouter at [openrouter.ai/models](https://openrouter.ai/models).
+
+  </Tab>
+
+  <Tab title="Ainestra Cloud">
+
+  [Ainestra Cloud](https://ainestracloud.com) is an OpenAI-compatible multi-model AI gateway exposing frontier LLMs at `https://api.ainestracloud.com/v1`:
+
+  - **Platform**: [ainestracloud.com](https://ainestracloud.com)
+  - **Model Catalog**: [ainestracloud.com/models](https://ainestracloud.com/models/)
+  - **Documentation**: [docs.ainestracloud.com](https://docs.ainestracloud.com/)
+
+  ```python
+  from camel.agents import ChatAgent
+  from camel.configs import AinestraConfig
+  from camel.models import ModelFactory
+  from camel.types import ModelPlatformType, ModelType
+
+  model = ModelFactory.create(
+      model_platform=ModelPlatformType.AINESTRA,
+      model_type=ModelType.AINESTRA_DEEPSEEK_V4_1_FLASH,
+      model_config_dict=AinestraConfig(temperature=0.2).as_dict(),
+  )
+
+  agent = ChatAgent(
+      system_message="You are a helpful assistant.",
+      model=model,
+  )
+
+  response = agent.step("Say hi to CAMEL AI community.")
+  print(response.msgs[0].content)
+  ```
+
+  **Environment Variables:**
+  ```bash
+  export AINESTRA_API_KEY="your_ainestra_api_key_here"
+  export AINESTRA_API_BASE_URL="https://api.ainestracloud.com/v1"  # Optional
+  ```
+
+  **Model Support:**
+  - **Predefined enums (multi-group aggregate keys):** `AINESTRA_GPT_6_3_ASTRA`, `AINESTRA_DEEPSEEK_V4_1_FLASH`, `AINESTRA_GLM_5_4`, `AINESTRA_KIMI_K3_1_PRO`, and `AINESTRA_GROK_4_7` use `<route_slug>/<model>` routing.
+  - **Free-form string IDs:** Pass any model ID enabled on your key (such as `"deepseek-v4-pro"` or `"gpt-6.3-astra"` for single-group keys) directly as a string.
 
   </Tab>
 
