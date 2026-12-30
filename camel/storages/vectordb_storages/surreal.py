@@ -291,13 +291,17 @@ class SurrealStorage(BaseVectorStorage):
         Raises:
             Exception: If adding records fails.
         """
+        from surrealdb.data.types.record_id import RecordID
+
         logger.info(
             "Adding %d records to table '%s'.", len(records), self.table
         )
         try:
             validated_records = self._validate_and_convert_records(records)
-            for record in validated_records:
-                self._surreal_client.create(self.table, record)
+            for record, data in zip(records, validated_records):
+                self._surreal_client.create(
+                    RecordID(self.table, record.id), data
+                )
 
             logger.info(
                 "Successfully added %d records to table '%s'.",
