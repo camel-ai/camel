@@ -47,6 +47,16 @@ def get_pydantic_model(
         )
         return TemporaryModel(**data_dict).__class__
 
+    elif (
+        isinstance(input_data, type)
+        # Reject objects spoofing __class__ to look like a type.
+        and issubclass(type(input_data), type)
+        and issubclass(input_data, BaseModel)
+    ):
+        # Return BaseModel subclasses directly instead of rebuilding
+        # them via the callable() branch below (classes are callable).
+        return input_data
+
     elif callable(input_data):
         WrapperClass = create_model(  # type: ignore[call-overload]
             f"{input_data.__name__.capitalize()}Model",
@@ -58,8 +68,7 @@ def get_pydantic_model(
             },
         )
         return WrapperClass
-    if issubclass(input_data, BaseModel):
-        return input_data
+
     raise ValueError("Invalid input data provided.")
 
 

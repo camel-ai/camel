@@ -13,9 +13,73 @@
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 import unittest
 
-from pydantic import BaseModel, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 
-from camel.utils.response_format import model_from_json_schema
+from camel.utils.response_format import (
+    get_pydantic_model,
+    model_from_json_schema,
+)
+
+
+class TestGetPydanticModel(unittest.TestCase):
+    def test_base_model_subclass_returned_directly(self):
+        class Config(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+
+            name: str
+            retries: int = Field(default=3, ge=0)
+
+            @field_validator("name")
+            @classmethod
+            def non_empty(cls, v: str) -> str:
+                if not v.strip():
+                    raise ValueError("name must not be blank")
+                return v
+
+        result = get_pydantic_model(Config)
+
+        self.assertIs(result, Config)
+        self.assertIs(get_pydantic_model(BaseModel), BaseModel)
+        self.assertEqual(result(name="ok").retries, 3)
+        with self.assertRaises(ValidationError):
+            result(name="   ", retries=1)
+        with self.assertRaises(ValidationError):
+            result(name="ok", unknown="field")
+
+    def test_callable_is_wrapped(self):
+        def greet(name: str, age: int) -> str:
+            return f"{name} is {age}"
+
+        result = get_pydantic_model(greet)
+
+        instance = result(name="Alice", age=30)
+        self.assertEqual(instance.name, "Alice")
+        self.assertEqual(instance.age, 30)
+        with self.assertRaises(ValidationError):
+            result(name="Alice")
+
+    def test_json_string_is_converted(self):
+        result = get_pydantic_model('{"name": "Alice", "age": 30}')
+
+        instance = result(name="Bob", age=25)
+        self.assertEqual(instance.name, "Bob")
+        self.assertEqual(instance.age, 25)
+
+    def test_invalid_input_raises_value_error(self):
+        # An object spoofing __class__ to look like a type.
+        Pretend = type(
+            "Pretend", (), {"__class__": property(lambda self: type)}
+        )
+
+        for invalid in (123, None, Pretend()):
+            with self.assertRaises(ValueError):
+                get_pydantic_model(invalid)
 
 
 class TestModelFromJsonSchema(unittest.TestCase):
