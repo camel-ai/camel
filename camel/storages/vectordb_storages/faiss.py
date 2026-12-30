@@ -316,6 +316,87 @@ class FaissStorage(BaseVectorStorage):
         if not records:
             return
 
+        # Keep the last occurrence of each ID in the batch.
+        records = list({record.id: record for record in records}.values())
+
+        # Validate and prepare every record before changing the storage.
+        prepared = []
+        for record in records:
+            try:
+                vector = np.array(record.vector, dtype=np.float32).reshape(
+                    1, -1
+                )
+                if vector.shape[1] != self.vector_dim:
+                    raise ValueError(
+                        f"dim mismatch {vector.shape[1]} != {self.vector_dim}"
+                    )
+                if self.distance == VectorDistance.COSINE:
+                    vector = self._normalize_vector(vector)
+                payload = (
+                    record.payload.copy() if record.payload is not None else {}
+                )
+                prepared.append((record, vector, payload))
+            except Exception as e:
+                raise RuntimeError(
+                    f"Failed to add vector to FAISS index: {e}"
+                ) from e
+
+        # Remove records with IDs that already exist before re-adding them.
+        # Otherwise FAISS appends a new vector while the mappings are
+        # overwritten, leaving ghost vectors and corrupting index positions.
+        existing_ids = [
+            record.id for record in records if record.id in self._id_to_index
+        ]
+
+        if existing_ids and self.index_type.startswith('IVF'):
+            # Rebuild from the final set of records. Deleting first can leave
+            # too few vectors to train the IVF index, even though the final
+            # set contains enough vectors.
+            replaced = set(existing_ids)
+            keep_ids = [id for id in self._id_to_index if id not in replaced]
+            try:
+                new_index = self._create_index()
+                train_vectors = np.vstack(
+                    [self._vectors[id].reshape(1, -1) for id in keep_ids]
+                    + [vector for _, vector, _ in prepared]
+                ).astype(np.float32, copy=False)
+                new_index.train(train_vectors)
+
+                new_id_to_index: Dict[str, int] = {}
+                new_index_to_id: Dict[int, str] = {}
+                new_payloads: Dict[str, Dict[str, Any]] = {}
+                new_vectors: Dict[str, np.ndarray] = {}
+                for id in keep_ids:
+                    vector = self._vectors[id].reshape(1, -1)
+                    new_index.add(vector)
+                    idx = len(new_id_to_index)
+                    new_id_to_index[id] = idx
+                    new_index_to_id[idx] = id
+                    new_payloads[id] = self._payloads[id]
+                    new_vectors[id] = self._vectors[id]
+                for record, vector, payload in prepared:
+                    new_index.add(vector)
+                    idx = len(new_id_to_index)
+                    new_id_to_index[record.id] = idx
+                    new_index_to_id[idx] = record.id
+                    new_payloads[record.id] = payload
+                    new_vectors[record.id] = vector.flatten().copy()
+            except Exception as e:
+                raise RuntimeError(
+                    f"Failed to add vector to FAISS index: {e}"
+                ) from e
+
+            self._index = new_index
+            self._id_to_index = new_id_to_index
+            self._index_to_id = new_index_to_id
+            self._payloads = new_payloads
+            self._vectors = new_vectors
+            self._save_to_disk()
+            return
+
+        if existing_ids:
+            self.delete(ids=existing_ids)
+
         # Check if the index needs training (for IVF indexes)
         if self.index_type.startswith('IVF') and not self._index.is_trained:
             # For IVF indexes, we need to train with vectors before adding
@@ -328,12 +409,7 @@ class FaissStorage(BaseVectorStorage):
                 raise RuntimeError(f"Failed to train FAISS index: {e}")
 
         # Add each record to the index
-        for record in records:
-            # Normalize vector if using cosine similarity
-            vector = np.array(record.vector, dtype=np.float32).reshape(1, -1)
-            if self.distance == VectorDistance.COSINE:
-                vector = self._normalize_vector(vector)
-
+        for record, vector, payload in prepared:
             # Get the next index
             idx = len(self._id_to_index)
 
@@ -344,10 +420,7 @@ class FaissStorage(BaseVectorStorage):
                 self._id_to_index[record.id] = idx
                 self._index_to_id[idx] = record.id
                 # Store payload
-                if record.payload is not None:
-                    self._payloads[record.id] = record.payload.copy()
-                else:
-                    self._payloads[record.id] = {}
+                self._payloads[record.id] = payload
                 # Store the original vector for later retrieval
                 self._vectors[record.id] = vector.flatten().copy()
             except Exception as e:
