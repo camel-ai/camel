@@ -13,9 +13,11 @@
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
 from typing import List
+from unittest.mock import Mock, patch
 
 import pytest
 
+from camel.agents.mcp_agent import MCPAgent
 from camel.parsers.mcp_tool_call_parser import extract_tool_calls_from_text
 
 
@@ -115,3 +117,18 @@ def test_extract_tool_calls_from_yaml_block() -> None:
 
     assert len(tool_calls) == 1
     assert tool_calls[0] == expected
+
+
+def test_function_calling_system_message() -> None:
+    with (
+        patch.object(MCPAgent, "_initialize_mcp_toolkit"),
+        patch(
+            "camel.agents.mcp_agent.ChatAgent.__init__", return_value=None
+        ) as init,
+    ):
+        MCPAgent(model=Mock(), function_calling_available=True)
+
+    assert init.call_args.kwargs["system_message"].content == (
+        "You are a helpful assistant, and you prefer "
+        "to use tools provided by the user to solve problems."
+    )
