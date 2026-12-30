@@ -45,3 +45,26 @@ jobs:
           pip install pytest dotenv
           # Exclude model_backend tests (e.g. single_agent example) when no API key in fork PRs
           pytest test/integration_test/test_minimal_dependency.py -m "not model_backend"
+
+  traceroot:
+    name: traceroot SDK integration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4.9.1
+        with:
+          python-version: "3.12"
+
+      - name: Run SDK tests with simulated model responses
+        run: |
+          python -m pip install -e . 'traceroot==0.5.2' 'pytest>=7,<8' python-dotenv \
+            'cohere>=5.11,<6' 'boto3>=1.42.64' 'anthropic>=0.89,<0.90'
+          # Fail on broken optional imports instead of skipping SDK tests.
+          python -c "import traceroot, anthropic, boto3, cohere"
+          python -m pytest -q test/integration_test/test_traceroot.py

@@ -65,7 +65,12 @@ from camel.models.xai_model import XAIModel
 from camel.models.yi_model import YiModel
 from camel.models.zhipuai_model import ZhipuAIModel
 from camel.types import ModelPlatformType, ModelType, UnifiedModelType
-from camel.utils import BaseTokenCounter, configure_langfuse
+from camel.utils import (
+    BaseTokenCounter,
+    configure_langfuse,
+    configure_traceroot,
+    traceroot,
+)
 
 
 class ModelFactory:
@@ -189,6 +194,8 @@ class ModelFactory:
         env_enabled_str = os.environ.get("LANGFUSE_ENABLED")
         if env_enabled_str and env_enabled_str.lower() == "true":
             configure_langfuse()
+        elif traceroot.update_span is not None:
+            configure_traceroot()
 
         # Convert string to ModelPlatformType enum if needed
         if isinstance(model_platform, str):

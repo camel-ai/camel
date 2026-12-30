@@ -42,7 +42,7 @@ runs:
       if: steps.cache-restore.outputs.cache-hit != 'true' || steps.validate-venv.outputs.cache-valid == 'false'
       run: |
         source .venv/bin/activate
-        uv pip install -e ".[all, dev, docs]"
+        uv sync --locked --extra all --extra dev --extra docs
       shell: bash
     - uses: actions/cache/save@v3
       name: Save caches based on uv.lock

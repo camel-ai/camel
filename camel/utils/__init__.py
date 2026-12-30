@@ -70,6 +70,11 @@ from .token_counting import (
     OpenAITokenCounter,
     get_model_encoding,
 )
+from .traceroot import (
+    configure_traceroot,
+    get_traceroot_status,
+    is_traceroot_available,
+)
 
 __all__ = [
     "print_text_animated",
@@ -121,6 +126,9 @@ __all__ = [
     "observe",
     "update_current_observation",
     "get_langfuse_status",
+    "configure_traceroot",
+    "is_traceroot_available",
+    "get_traceroot_status",
     "get_current_agent_id",
     "set_current_agent_id",
     "is_streaming_response",

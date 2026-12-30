@@ -21,6 +21,7 @@ import threading
 import types
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from inspect import Parameter, getsource, signature
 from typing import (
     Any,
@@ -734,6 +735,7 @@ class FunctionTool:
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             _SYNC_TOOL_EXECUTOR,
+            copy_context().run,
             functools.partial(self.func, *args, **kwargs),
         )
 
