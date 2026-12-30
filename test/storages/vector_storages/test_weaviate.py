@@ -12,11 +12,22 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 import json
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from camel.storages import VectorDBQuery, VectorRecord, WeaviateStorage
+
+
+@pytest.fixture(autouse=True)
+def mock_weaviate_module(monkeypatch):
+    module = MagicMock()
+    monkeypatch.setitem(sys.modules, "weaviate", module)
+    monkeypatch.setitem(sys.modules, "weaviate.classes", module.classes)
+    monkeypatch.setitem(
+        sys.modules, "weaviate.classes.query", module.classes.query
+    )
 
 
 @pytest.fixture
@@ -73,6 +84,42 @@ def test_weaviate_storage_initialization(mock_weaviate_client):
         assert storage.connection_type == "local"
         assert storage.distance_metric == "cosine"
         assert storage.vector_index_type == "hnsw"
+
+
+def test_collection_check_failure_prevents_creation(mock_weaviate_client):
+    client, collection = mock_weaviate_client
+    error = PermissionError("401 Unauthorized")
+    collection.config.get.side_effect = error
+    client.collections.exists.side_effect = error
+
+    with (
+        patch.object(
+            WeaviateStorage, "_get_connection_client", return_value=client
+        ),
+        patch.object(WeaviateStorage, "_create_collection") as create,
+        pytest.raises(PermissionError) as exc,
+    ):
+        WeaviateStorage(vector_dim=4, collection_name="Memories")
+
+    assert exc.value is error
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_collection_check_on_initialization(mock_weaviate_client, exists):
+    client, _ = mock_weaviate_client
+    client.collections.exists.return_value = exists
+
+    with (
+        patch.object(
+            WeaviateStorage, "_get_connection_client", return_value=client
+        ),
+        patch.object(WeaviateStorage, "_create_collection") as create,
+    ):
+        WeaviateStorage(vector_dim=4, collection_name="Memories")
+
+    client.collections.exists.assert_called_once_with("Memories")
+    assert create.call_count == int(not exists)
 
 
 def test_add_vectors(mock_weaviate_client):
