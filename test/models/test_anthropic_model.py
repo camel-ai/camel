@@ -61,6 +61,7 @@ def _make_strict_openai_tool(
     [
         ModelType.CLAUDE_3_7_SONNET,
         ModelType.CLAUDE_SONNET_4_5,
+        ModelType.CLAUDE_SONNET_5_5,
         ModelType.CLAUDE_OPUS_4_5,
         ModelType.CLAUDE_OPUS_4_6,
         ModelType.CLAUDE_OPUS_4_8,
