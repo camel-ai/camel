@@ -14,6 +14,7 @@
 import math
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, List, cast
 
@@ -24,8 +25,20 @@ from camel.utils import MCPServer
 
 logger = get_logger(__name__)
 
-TEMP_DIR = Path('/tmp/earth_science')
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+class _LazyTempDir(os.PathLike):
+    r"""Output directory that is created on first use, not at import."""
+
+    def __fspath__(self) -> str:
+        path = Path(tempfile.gettempdir()) / 'earth_science'
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    def __truediv__(self, other: str) -> Path:
+        return Path(self) / other
+
+
+TEMP_DIR = _LazyTempDir()
 
 
 @MCPServer()
