@@ -67,6 +67,7 @@ CAMEL supports a wide range of models, including [OpenAI’s GPT series](https:/
 | **CometAPI**     | [supported models](https://api.cometapi.com/pricing) |
 | **Nebius**       | [supported models](https://tokenfactory.nebius.com/model-catalog.md) |
 | **OpenRouter**   | [supported models](https://openrouter.ai/models) |
+| **SpicyAPI**     | [supported models](https://spicyapi.ai/models) |
 | **OrcaRouter**   | [supported models](https://www.orcarouter.ai/models) |
 | **PPIO**         | [supported models](https://ppio.com/model-api/console) |
 | **LiteLLM**      | [supported models](https://docs.litellm.ai/docs/providers) |
@@ -428,6 +429,43 @@ Integrate your favorite models into CAMEL-AI with straightforward Python calls. 
   ```
 
   **Available Models:** View the full list of models available through OpenRouter at [openrouter.ai/models](https://openrouter.ai/models).
+
+  </Tab>
+
+  <Tab title="SpicyAPI">
+
+  Connect to 200+ chat and multimodal models through [SpicyAPI](https://spicyapi.ai/)'s OpenAI-compatible API:
+
+  **Setup:** Export your SpicyAPI key (from [spicyapi.ai/console/keys](https://spicyapi.ai/console/keys)) as an environment variable:
+
+  ```bash
+  export SPICY_API_KEY="sk-spicy-your-api-key"
+  ```
+
+  ```python
+  import os
+  from camel.models import ModelFactory
+  from camel.types import ModelPlatformType
+  from camel.agents import ChatAgent
+
+  model = ModelFactory.create(
+      model_platform=ModelPlatformType.OPENAI_COMPATIBLE_MODEL,
+      model_type="deepseek/v4.1-flash/chat",
+      url="https://api.spicyapi.ai/v1",
+      api_key=os.getenv("SPICY_API_KEY"),
+      model_config_dict={"temperature": 0.2},
+  )
+
+  agent = ChatAgent(
+      system_message="You are a helpful assistant.",
+      model=model,
+  )
+
+  response = agent.step("Explain idempotency keys in HTTP APIs.")
+  print(response.msgs[0].content)
+  ```
+
+  **Available Models:** Chat model IDs end in `/chat` (for example `deepseek/v4.1-flash/chat`, `openai/gpt-5.4/chat`, and `anthropic/claude-sonnet-5.6/chat`). Browse live model IDs at [spicyapi.ai/models](https://spicyapi.ai/models) or read the [OpenAI migration guide](https://docs.spicyapi.ai/docs/migrate-from-openai).
 
   </Tab>
 
