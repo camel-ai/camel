@@ -650,8 +650,8 @@ class WebDeployToolkit(BaseToolkit):
             self._save_server_registry()
 
             # Wait for server to start with timeout
-            start_time = time.time()
-            while time.time() - start_time < 5:
+            start_time = time.monotonic()
+            while time.monotonic() - start_time < 5:
                 if not self._is_port_available(port):
                     # Port is now in use, server started
                     break
