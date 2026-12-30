@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from camel.interpreters.base import BaseInterpreter
 from camel.interpreters.interpreter_error import InterpreterError
+from camel.logger import get_logger
 from camel.utils import dependencies_required
+
+logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from jupyter_client import BlockingKernelClient, KernelManager
@@ -81,6 +84,19 @@ class JupyterKernelInterpreter(BaseInterpreter):
         ansi_escape = re.compile(r'\x1B[@-_][0-?]*[ -/]*[@-~]')
         return ansi_escape.sub('', output)
 
+    def _confirm_execution(
+        self, message: str, prompt: str, declined_message: str
+    ) -> None:
+        r"""Prompt the user before executing local kernel work."""
+        logger.info(message)
+        while True:
+            choice = input(prompt).lower().strip()
+            if choice in ["y", "yes", "ye"]:
+                return
+            if choice in ["no", "n", ""]:
+                raise InterpreterError(declined_message)
+            print("Please enter 'y' or 'n'.")
+
     def _execute(self, code: str, timeout: float) -> str:
         r"""Execute the code in the Jupyter kernel and return the result."""
 
@@ -135,8 +151,23 @@ class JupyterKernelInterpreter(BaseInterpreter):
                 executed code.
 
         Raises:
-            InterpreterError: If there is an error when doing code execution.
+            InterpreterError: If the user declines to run the code or if
+                there is an error when doing code execution.
         """
+        if self.require_confirm:
+            self._confirm_execution(
+                message=(
+                    f"The following {code_type} code will run on your "
+                    f"computer: {code}"
+                ),
+                prompt="Running code? [y/N]:",
+                declined_message=(
+                    "Execution halted: User opted not to run the code. "
+                    "This choice stops the current operation and any "
+                    "further code execution."
+                ),
+            )
+
         self._initialize_if_needed()
 
         if code_type == "bash":
@@ -158,7 +189,23 @@ class JupyterKernelInterpreter(BaseInterpreter):
             str: A string containing the captured result of the
                 executed command.
 
+        Raises:
+            InterpreterError: If the user declines to run the command.
         """
+        if self.require_confirm:
+            self._confirm_execution(
+                message=(
+                    "The following shell command will run on your "
+                    f"computer: {command}"
+                ),
+                prompt="Running command? [y/N]:",
+                declined_message=(
+                    "Execution halted: User opted not to run the "
+                    "command. This choice stops the current operation "
+                    "and any further command execution."
+                ),
+            )
+
         try:
             self._initialize_if_needed()
             system_command = f"!{command}"
