@@ -247,3 +247,34 @@ def test_milvus_bug_single_result(milvus_test_setup):
     assert (
         call_args['limit'] == 3
     )  # Even though limit=3, the buggy version only returns the first result
+
+
+def test_milvus_none_payload_round_trip(milvus_test_setup):
+    r"""A record added with payload=None can be queried back."""
+    storage, mock_client, _ = milvus_test_setup
+
+    storage.add([VectorRecord(vector=[0.1, 0.1, 0.1, 0.1], id='1')])
+    stored = mock_client.insert.call_args[1]['data'][0]
+    assert stored['payload'] == {}
+
+    # Return exactly what was stored
+    mock_client.search.return_value = [
+        [{'id': stored['id'], 'distance': 0.9, 'entity': stored}]
+    ]
+    results = storage.query(
+        VectorDBQuery(query_vector=[0.1, 0.1, 0.1, 0.1], top_k=1)
+    )
+
+    assert results[0].record.payload == {}
+
+
+def test_milvus_query_legacy_empty_string_payload(milvus_test_setup):
+    r"""Rows already stored with payload='' can still be queried."""
+    storage, _, search_results = milvus_test_setup
+    search_results[0][0]['entity']['payload'] = ''
+
+    results = storage.query(
+        VectorDBQuery(query_vector=[0.1, 0.1, 0.1, 0.1], top_k=3)
+    )
+
+    assert results[0].record.payload == {}
