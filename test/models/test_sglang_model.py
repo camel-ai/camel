@@ -153,3 +153,48 @@ def test_sglang_function_call(sglang_model_cleanup):
         assert len(response.choices[0].message.tool_calls) > 0
         tool_call = response.choices[0].message.tool_calls[0]
         assert tool_call.function.name == "test_tool"
+
+
+def test_sglang_inactivity_monitor_uses_monotonic_clock(sglang_model_cleanup):
+    model = sglang_model_cleanup(ModelType.GPT_4O_MINI)
+    fake_proc = MagicMock()
+    model.server_process = fake_proc
+    model.last_run_time = 100.0
+
+    class _StopMonitor(Exception):
+        pass
+
+    sleep_calls = 0
+
+    def fake_sleep(_seconds: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls > 1:
+            raise _StopMonitor()
+
+    # Wall clock jumps +3600s, while monotonic clock only advanced 5s (< 600s).
+    with (
+        patch("camel.models.sglang_model.time.sleep", side_effect=fake_sleep),
+        patch("camel.models.sglang_model.time.time", return_value=5000.0),
+        patch("camel.models.sglang_model.time.monotonic", return_value=105.0),
+        patch(
+            "camel.models.sglang_model._terminate_process"
+        ) as mock_terminate,
+    ):
+        with pytest.raises(_StopMonitor):
+            model._monitor_inactivity()
+        mock_terminate.assert_not_called()
+        assert model.server_process is fake_proc
+
+    # Once monotonic clock advances past 600s, the server is terminated.
+    with (
+        patch("camel.models.sglang_model.time.sleep", return_value=None),
+        patch("camel.models.sglang_model.time.monotonic", return_value=705.0),
+        patch(
+            "camel.models.sglang_model._terminate_process"
+        ) as mock_terminate,
+    ):
+        model._monitor_inactivity()
+        mock_terminate.assert_called_once_with(fake_proc)
+        assert model.server_process is None
+        assert model._client is None

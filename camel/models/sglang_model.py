@@ -175,7 +175,7 @@ class SGLangModel(BaseModelBackend):
                     target=self._monitor_inactivity, daemon=True
                 )
                 self._inactivity_thread.start()
-            self.last_run_time = time.time()
+            self.last_run_time = time.monotonic()
             # Initialize client after server starts if not already set
             if self._client is None:
                 self._client = OpenAI(
@@ -213,8 +213,8 @@ class SGLangModel(BaseModelBackend):
             # Over 10 minutes
             with self._lock:
                 # Over 10 minutes
-                if self.last_run_time and (
-                    time.time() - self.last_run_time > 600
+                if self.last_run_time is not None and (
+                    time.monotonic() - self.last_run_time > 600
                 ):
                     if self.server_process:
                         _terminate_process(self.server_process)
@@ -271,7 +271,7 @@ class SGLangModel(BaseModelBackend):
 
         with self._lock:
             # Update last run time
-            self.last_run_time = time.time()
+            self.last_run_time = time.monotonic()
             async_client = self._async_client
 
         if async_client is None:
@@ -335,7 +335,7 @@ class SGLangModel(BaseModelBackend):
 
         with self._lock:
             # Update last run time
-            self.last_run_time = time.time()
+            self.last_run_time = time.monotonic()
             client = self._client
 
         if client is None:
@@ -467,7 +467,7 @@ def _wait_for_server(base_url: str, timeout: Optional[float] = 30) -> None:
     # Set a default value if timeout is None
     actual_timeout = 30 if timeout is None else timeout
 
-    start_time = time.time()
+    start_time = time.monotonic()
     while True:
         try:
             response = requests.get(
@@ -489,13 +489,13 @@ def _wait_for_server(base_url: str, timeout: Optional[float] = 30) -> None:
                 )
                 break
 
-            if time.time() - start_time > actual_timeout:
+            if time.monotonic() - start_time > actual_timeout:
                 raise TimeoutError(
                     f"Server did not become ready within "
                     f"{actual_timeout} seconds"
                 )
         except (requests.exceptions.RequestException, TimeoutError) as e:
-            if time.time() - start_time > actual_timeout:
+            if time.monotonic() - start_time > actual_timeout:
                 raise TimeoutError(
                     f"Server did not become ready within "
                     f"{actual_timeout} seconds: {e}"
