@@ -353,7 +353,10 @@ def sanitize_and_enforce_required(parameters_dict):
         r"""Close unspecified objects and report strict compatibility."""
         strict_compatible = True
         if isinstance(obj, dict):
-            if obj.get("type") == "object":
+            schema_type = obj.get("type")
+            if schema_type == "object" or (
+                isinstance(schema_type, list) and "object" in schema_type
+            ):
                 if "additionalProperties" not in obj:
                     obj["additionalProperties"] = False
                 elif obj["additionalProperties"] is not False:
