@@ -137,17 +137,17 @@ class MeshyToolkit(BaseToolkit):
         """
         import time
 
-        start_time = time.time()
+        start_time = time.monotonic()
 
         while True:
-            if time.time() - start_time > timeout:
+            if time.monotonic() - start_time > timeout:
                 raise TimeoutError(
                     f"Task {task_id} timed out after {timeout} seconds"
                 )
 
             response = self.get_task_status(task_id)
             status = response.get("status")  # Direct access to status field
-            elapsed = int(time.time() - start_time)
+            elapsed = int(time.monotonic() - start_time)
 
             print(f"Status after {elapsed}s: {status}")
 
