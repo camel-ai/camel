@@ -12,6 +12,8 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
+from types import SimpleNamespace
+
 from camel.prompts.base import (
     CodePrompt,
     TextPrompt,
@@ -77,6 +79,7 @@ def test_text_prompt_key_words():
 
     prompt = prompt.format(age=30)
     assert prompt.key_words == set()
+    assert TextPrompt('{}').key_words == set()
 
 
 def test_text_prompt_format():
@@ -89,6 +92,43 @@ def test_text_prompt_format():
 
     # Partial formatting
     assert prompt.format(name=name) == 'Your name and age are: John, {age}'
+
+
+def test_text_prompt_format_spec():
+    prompt = TextPrompt('Hi {name:>10}')
+    assert prompt.key_words == {'name'}
+    assert prompt.format() == prompt
+    assert prompt.format(name='John') == 'Hi       John'
+
+
+def test_text_prompt_conversion():
+    prompt = TextPrompt('Hi {name!r}')
+    assert prompt.key_words == {'name'}
+    assert prompt.format() == prompt
+    assert prompt.format(name='John') == 'Hi ' + repr('John')
+
+
+def test_text_prompt_escaped_braces():
+    prompt = TextPrompt('{{"a": 1}}')
+    assert prompt.key_words == set()
+    assert prompt.format() == '{"a": 1}'
+    assert TextPrompt('{{{name!r:}}}').format() == '{{name!r:}}'
+
+
+def test_text_prompt_field_access():
+    prompt = TextPrompt('{user.name}: {items[0]}')
+    assert prompt.key_words == {'user', 'items'}
+    partial = prompt.format(user=SimpleNamespace(name='John'))
+    assert partial == 'John: {items[0]}'
+    assert partial.format(items=['apple']) == 'John: apple'
+
+
+def test_text_prompt_nested_format_spec():
+    prompt = TextPrompt('{}: {value:0{width}d}')
+    assert prompt.format('Total') == 'Total: {value:0{width}d}'
+    assert prompt.format('Total', value=7) == 'Total: {value:0{width}d}'
+    assert prompt.format('Total', value=7, width=3) == 'Total: 007'
+    assert TextPrompt('{:{width}} {}').format(7, 8) == '{:{width}} 8'
 
 
 def test_text_prompt_manipulate():
