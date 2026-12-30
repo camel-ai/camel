@@ -16,6 +16,7 @@ import ast
 import asyncio
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -410,16 +411,46 @@ class PythonVerifier(BaseVerifier):
             tmp.write(code)
             tmp_path = tmp.name
 
-        proc = await asyncio.create_subprocess_exec(
-            venv_path,
-            tmp_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=self._timeout
-        )
-        os.remove(tmp_path)
+        proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                venv_path,
+                tmp_path,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=(os.name != "nt"),
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=self._timeout
+                )
+            except BaseException:
+                if proc.returncode is None:
+                    if os.name != "nt" and hasattr(os, "killpg"):
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        except OSError:
+                            try:
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                    else:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except (asyncio.TimeoutError, ProcessLookupError):
+                        pass
+                raise
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         return (
             stdout.decode().strip(),
             stderr.decode().strip(),
