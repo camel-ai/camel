@@ -52,6 +52,7 @@ from camel.utils import (
     retry_on_error,
     sanitize_filename,
 )
+from camel.utils.commons import console_lock
 
 from .browser_toolkit_commons import (
     ACTION_WITH_FEEDBACK_LIST,
@@ -315,7 +316,8 @@ class AsyncBaseBrowser:
             f"Do you want to analyze the video on the current "
             f"page({current_url})? This operation may take a long time.(y/n): "
         )
-        user_confirmation = input(confirmation_message)
+        with console_lock:
+            user_confirmation = input(confirmation_message)
 
         if user_confirmation.lower() not in ['y', 'yes']:
             return "User cancelled the video analysis."

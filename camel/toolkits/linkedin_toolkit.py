@@ -22,6 +22,7 @@ import requests
 from camel.toolkits import FunctionTool
 from camel.toolkits.base import BaseToolkit
 from camel.utils import MCPServer, handle_http_error
+from camel.utils.commons import console_lock
 
 LINKEDIN_POST_LIMIT = 1300
 
@@ -110,14 +111,14 @@ class LinkedInToolkit(BaseToolkit):
         Reference:
             https://docs.microsoft.com/en-us/linkedin/marketing/integrations/community-management/shares/ugc-post-api
         """
-        print(
-            "You are going to delete a LinkedIn post "
-            f"with the following ID: {post_id}"
-        )
-
-        confirm = input(
-            "Are you sure you want to delete this post? (yes/no): "
-        )
+        with console_lock:
+            print(
+                "You are going to delete a LinkedIn post "
+                f"with the following ID: {post_id}"
+            )
+            confirm = input(
+                "Are you sure you want to delete this post? (yes/no): "
+            )
         if confirm.lower() != "yes":
             return "Execution cancelled by the user."
 

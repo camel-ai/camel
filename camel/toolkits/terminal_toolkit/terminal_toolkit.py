@@ -43,6 +43,7 @@ from camel.toolkits.terminal_toolkit.utils import (
     setup_initial_env_with_venv,
 )
 from camel.utils import MCPServer
+from camel.utils.commons import console_lock
 
 logger = get_logger(__name__)
 
@@ -78,10 +79,11 @@ def _default_console_approval(command: str) -> bool:
     if sys.stdin is None or not sys.stdin.isatty():
         return False
     try:
-        response = input(
-            f"\n[TerminalToolkit] Approve command or process input:\n"
-            f"  {command}\nApprove? (y/N): "
-        )
+        with console_lock:
+            response = input(
+                f"\n[TerminalToolkit] Approve command or process input:\n"
+                f"  {command}\nApprove? (y/N): "
+            )
         return response.strip().lower() in ("y", "yes")
     except EOFError:
         return False
@@ -1343,49 +1345,46 @@ class TerminalToolkit(BaseToolkit):
         """
         # Use print for user-facing messages since this is an interactive
         # function that requires terminal input via input()
-        print("\n" + "=" * 60)
-        print("LLM Agent needs your help!")
-        print(f"PROMPT: {prompt}")
+        session_exists = id in self.shell_sessions
+        if session_exists:
+            # Get the latest output to show the user the current state
+            last_output = self._collect_output_until_idle(id).strip()
+
+        # The lock is released before acting on the reply, which may itself
+        # need to ask for approval.
+        with console_lock:
+            print("\n" + "=" * 60)
+            print("LLM Agent needs your help!")
+            print(f"PROMPT: {prompt}")
+            if session_exists:
+                print(f"SESSION: '{id}' (active)")
+                print("=" * 60)
+                print("--- LAST OUTPUT ---")
+                print(last_output or "(no output)")
+                print("-------------------")
+            try:
+                user_input = input(
+                    "Your input: " if session_exists else "Your response: "
+                ).strip()
+            except EOFError:
+                user_input = None
 
         # Case 1: Session doesn't exist - offer to create one
-        if id not in self.shell_sessions:
-            try:
-                user_input = input("Your response: ").strip()
-                if not user_input:
-                    return "No user response."
-                else:
-                    print(f"Creating session '{id}' and executing command...")
-                    result = self.shell_exec(id, user_input, block=True)
-                    return (
-                        f"Session '{id}' created and "
-                        f"executed command:\n{result}"
-                    )
-            except EOFError:
+        if not session_exists:
+            if user_input is None:
                 return f"User input interrupted for session '{id}' creation."
+            if not user_input:
+                return "No user response."
+            print(f"Creating session '{id}' and executing command...")
+            result = self.shell_exec(id, user_input, block=True)
+            return f"Session '{id}' created and executed command:\n{result}"
 
-        # Case 2: Session exists - show context and interact
-        else:
-            # Get the latest output to show the user the current state
-            last_output = self._collect_output_until_idle(id)
-            last_output_display = (
-                last_output.strip() if last_output.strip() else "(no output)"
-            )
-
-            print(f"SESSION: '{id}' (active)")
-            print("=" * 60)
-            print("--- LAST OUTPUT ---")
-            print(last_output_display)
-            print("-------------------")
-
-            try:
-                user_input = input("Your input: ").strip()
-                if not user_input:
-                    return f"User provided no input for session '{id}'."
-                else:
-                    # Send input to the existing session
-                    return self.shell_write_to_process(id, user_input)
-            except EOFError:
-                return f"User input interrupted for session '{id}'."
+        # Case 2: Session exists - send the input to it
+        if user_input is None:
+            return f"User input interrupted for session '{id}'."
+        if not user_input:
+            return f"User provided no input for session '{id}'."
+        return self.shell_write_to_process(id, user_input)
 
     def shell_write_content_to_file(self, content: str, file_path: str) -> str:
         r"""Writes the specified content to a file at the given path.

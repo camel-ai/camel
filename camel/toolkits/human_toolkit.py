@@ -17,6 +17,7 @@ from typing import List
 
 from camel.toolkits.base import BaseToolkit
 from camel.toolkits.function_tool import FunctionTool
+from camel.utils.commons import console_lock
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +47,10 @@ class HumanToolkit(BaseToolkit):
         Returns:
             str: The user's response to the question.
         """
-        print(f"Question: {question}")
-        logger.info(f"Question: {question}")
-        reply = input("Your reply: ")
+        with console_lock:
+            print(f"Question: {question}")
+            logger.info(f"Question: {question}")
+            reply = input("Your reply: ")
         logger.info(f"User reply: {reply}")
         return reply
 

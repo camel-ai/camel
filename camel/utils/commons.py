@@ -54,6 +54,10 @@ from camel.types import TaskType
 
 from .constants import Constants
 
+# Held from showing a console question until its answer is read, so that
+# parallel tool calls cannot consume each other's answers from stdin.
+console_lock = threading.Lock()
+
 F = TypeVar('F', bound=Callable[..., Any])
 T = TypeVar('T', bound=BaseModel)
 

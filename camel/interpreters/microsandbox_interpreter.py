@@ -18,6 +18,7 @@ from camel.interpreters.base import BaseInterpreter
 from camel.interpreters.interpreter_error import InterpreterError
 from camel.logger import get_logger
 from camel.utils import dependencies_required
+from camel.utils.commons import console_lock
 
 logger = get_logger(__name__)
 
@@ -148,11 +149,11 @@ class MicrosandboxInterpreter(BaseInterpreter):
 
         # Print code for security checking
         if self.require_confirm:
-            logger.info(
+            self._confirm_execution(
+                "code",
                 f"The following {code_type} code will run on "
-                f"microsandbox: {code}"
+                f"microsandbox: {code}",
             )
-            self._confirm_execution("code")
 
         # Run the code asynchronously
         return asyncio.run(self._run_async(code, code_type))
@@ -289,27 +290,31 @@ class MicrosandboxInterpreter(BaseInterpreter):
             else "Command executed successfully (no output)"
         )
 
-    def _confirm_execution(self, execution_type: str) -> None:
+    def _confirm_execution(self, execution_type: str, message: str) -> None:
         r"""Prompt user for confirmation before executing code or commands.
 
         Args:
             execution_type (str): Type of execution ('code' or 'command').
+            message (str): What is about to run, shown to the user.
 
         Raises:
             InterpreterError: If user declines to run the code/command.
         """
-        while True:
-            choice = input(f"Running {execution_type}? [Y/n]:").lower()
-            if choice in ["y", "yes", "ye"]:
-                break
-            elif choice not in ["no", "n"]:
-                continue
-            raise InterpreterError(
-                f"Execution halted: User opted not to run the "
-                f"{execution_type}. "
-                f"This choice stops the current operation and any "
-                f"further {execution_type} execution."
-            )
+        with console_lock:
+            logger.info(message)
+            print(message)
+            while True:
+                choice = input(f"Running {execution_type}? [Y/n]:").lower()
+                if choice in ["y", "yes", "ye"]:
+                    break
+                elif choice not in ["no", "n"]:
+                    continue
+                raise InterpreterError(
+                    f"Execution halted: User opted not to run the "
+                    f"{execution_type}. "
+                    f"This choice stops the current operation and any "
+                    f"further {execution_type} execution."
+                )
 
     def supported_code_types(self) -> List[str]:
         r"""Provides supported code types by the interpreter."""
@@ -353,11 +358,11 @@ class MicrosandboxInterpreter(BaseInterpreter):
         """
         # Print command for security checking
         if self.require_confirm:
-            logger.info(
+            self._confirm_execution(
+                "command",
                 f"The following shell command will run on "
-                f"microsandbox: {command}"
+                f"microsandbox: {command}",
             )
-            self._confirm_execution("command")
 
         return asyncio.run(self._execute_command_async(command))
 

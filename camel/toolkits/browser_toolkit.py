@@ -49,6 +49,7 @@ from camel.utils import (
     retry_on_error,
     sanitize_filename,
 )
+from camel.utils.commons import console_lock
 
 # Import shared components from browser_toolkit_commons
 from .browser_toolkit_commons import (
@@ -290,7 +291,8 @@ class BaseBrowser:
             f"Do you want to analyze the video on the current "
             f"page({current_url})? This operation may take a long time.(y/n): "
         )
-        user_confirmation = input(confirmation_message)
+        with console_lock:
+            user_confirmation = input(confirmation_message)
 
         if user_confirmation.lower() not in ['y', 'yes']:
             return "User cancelled the video analysis."
