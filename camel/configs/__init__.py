@@ -19,6 +19,7 @@ from .atlascloud_config import ATLASCLOUD_API_PARAMS, AtlasCloudConfig
 from .avian_config import AVIAN_API_PARAMS, AvianConfig
 from .base_config import BaseConfig
 from .bedrock_config import BEDROCK_API_PARAMS, BedrockConfig
+from .bf16_config import BF16_API_PARAMS, BF16Config
 from .cerebras_config import CEREBRAS_API_PARAMS, CerebrasConfig
 from .cohere_config import COHERE_API_PARAMS, CohereConfig
 from .cometapi_config import COMETAPI_API_PARAMS, CometAPIConfig
@@ -73,6 +74,7 @@ __all__ = [
     'ATLASCLOUD_API_PARAMS',
     'AVIAN_API_PARAMS',
     'BEDROCK_API_PARAMS',
+    'BF16_API_PARAMS',
     'CEREBRAS_API_PARAMS',
     'COHERE_API_PARAMS',
     'COMETAPI_API_PARAMS',
@@ -116,6 +118,7 @@ __all__ = [
     'AnthropicConfig',
     'AtlasCloudConfig',
     'AvianConfig',
+    'BF16Config',
     'BaseConfig',
     'BedrockConfig',
     'CerebrasConfig',
