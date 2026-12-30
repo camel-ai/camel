@@ -28,6 +28,12 @@ from camel.utils import dependencies_required
 
 logger = get_logger(__name__)
 
+_DISTANCE_INDEX_OPS: Dict[VectorDistance, str] = {
+    VectorDistance.COSINE: "vector_cosine_ops",
+    VectorDistance.EUCLIDEAN: "vector_l2_ops",
+    VectorDistance.DOT: "vector_ip_ops",
+}
+
 
 class PgVectorStorage(BaseVectorStorage):
     r"""PgVectorStorage is an implementation of BaseVectorStorage for
@@ -113,13 +119,19 @@ class PgVectorStorage(BaseVectorStorage):
 
             with self._conn.cursor() as cur:
                 index_name = f"{self.table_name}_vector_idx"
+                index_ops = _DISTANCE_INDEX_OPS.get(self.distance)
+                if index_ops is None:
+                    raise ValueError(
+                        f"Unsupported distance metric: {self.distance}"
+                    )
                 query = SQL("""
                     CREATE INDEX IF NOT EXISTS {index_name}
                     ON {table}
-                    USING hnsw (vector vector_cosine_ops)
+                    USING hnsw (vector {index_ops})
                 """).format(
                     index_name=Identifier(index_name),
                     table=Identifier(self.table_name),
+                    index_ops=SQL(index_ops),
                 )
                 cur.execute(query)
                 self._conn.commit()
