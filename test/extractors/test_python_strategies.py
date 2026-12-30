@@ -11,6 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
+import json
+
 import pytest
 
 from camel.extractors.python_strategies import (
@@ -50,6 +52,12 @@ async def test_boxed_strategy():
     text = r"\boxed{content with \{ escaped \} braces}"
     result = await strategy.extract(text)
     assert result == r"content with \{ escaped \} braces"
+
+    # Test JSON-decoded \boxed{} where \b was decoded as backspace (\x08)
+    at_start = json.loads(r'{"a": "\boxed{42}"}')["a"]
+    in_middle = json.loads(r'{"a": "The final answer is \boxed{42}."}')["a"]
+    assert await strategy.extract(at_start) == "42"
+    assert await strategy.extract(in_middle) == "42"
 
     # Test invalid cases
     assert await strategy.extract("no boxed content") is None
