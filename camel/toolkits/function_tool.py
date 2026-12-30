@@ -410,15 +410,12 @@ def sanitize_and_enforce_required(parameters_dict):
                 has_ref = '$ref' in field_schema
                 has_any_of = 'anyOf' in field_schema
 
-                if has_ref:
-                    # Fields with $ref shouldn't have additional type field
-                    # The $ref itself defines the type structure
-                    pass
-                elif has_any_of:
+                if has_any_of:
                     # Field already has anyOf
                     any_of_types = field_schema['anyOf']
                     has_null_type = any(
-                        item.get('type') == 'null' for item in any_of_types
+                        isinstance(item, dict) and item.get('type') == 'null'
+                        for item in any_of_types
                     )
                     if not has_null_type:
                         # Add null type to anyOf
@@ -426,6 +423,13 @@ def sanitize_and_enforce_required(parameters_dict):
                     # Remove conflicting type field if it exists
                     if 'type' in field_schema:
                         del field_schema['type']
+                elif has_ref:
+                    # Fields with $ref cannot have sibling keys in OpenAI
+                    # strict mode, so wrap the $ref in a nullable anyOf.
+                    # Preserve allowed metadata (e.g. description) outside.
+                    ref_schema = {'$ref': field_schema.pop('$ref')}
+                    field_schema.pop('type', None)
+                    field_schema['anyOf'] = [ref_schema, {'type': 'null'}]
                 elif current_type:
                     if isinstance(current_type, str):
                         # Single type - convert to array with null
