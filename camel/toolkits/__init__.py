@@ -43,6 +43,7 @@ from .arxiv_toolkit import ArxivToolkit
 from .slack_toolkit import SlackToolkit
 from .whatsapp_toolkit import WhatsAppToolkit
 from .plivo_toolkit import PlivoToolkit
+from .grades_toolkit import GradesToolkit
 from .wechat_official_toolkit import WeChatOfficialToolkit
 from .dingtalk import DingtalkToolkit
 from .lark_toolkit import LarkToolkit
@@ -126,6 +127,7 @@ __all__ = [
     'SlackToolkit',
     'WhatsAppToolkit',
     'PlivoToolkit',
+    'GradesToolkit',
     'WeChatOfficialToolkit',
     'DingtalkToolkit',
     'LarkToolkit',
