@@ -27,6 +27,7 @@ import zipfile
 from functools import wraps
 from http import HTTPStatus
 from pathlib import Path
+from string import Formatter
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -76,20 +77,25 @@ def print_text_animated(text, delay: float = 0.02, end: str = ""):
 
 
 def get_prompt_template_key_words(template: str) -> Set[str]:
-    r"""Given a string template containing curly braces {}, return a set of
-    the words inside the braces.
+    r"""Returns the root field names in a prompt template.
 
     Args:
         template (str): A string containing curly braces.
 
     Returns:
-        List[str]: A list of the words inside the curly braces.
+        Set[str]: The names of the template's keyword arguments.
 
     Example:
         >>> get_prompt_template_key_words('Hi, {name}! How are you {status}?')
         {'name', 'status'}
     """
-    return set(re.findall(r'{([^}]*)}', template))
+    keys = set()
+    for _, field_name, _, _ in Formatter().parse(template):
+        if field_name:
+            root = field_name.partition('.')[0].partition('[')[0]
+            if root and not root.isdecimal():
+                keys.add(root)
+    return keys
 
 
 def get_first_int(string: str) -> Optional[int]:
