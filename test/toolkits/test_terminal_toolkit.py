@@ -594,3 +594,29 @@ def test_console_approval_interactive(monkeypatch, response, expected):
         terminal_toolkit_module._default_console_approval("echo test")
         is expected
     )
+
+
+def test_shell_ask_user_for_help_waits_past_timeout(monkeypatch, temp_dir):
+    import time
+
+    toolkit = TerminalToolkit(
+        timeout=0.05, working_directory=temp_dir, safe_mode=False
+    )
+    try:
+        assert getattr(
+            TerminalToolkit.shell_ask_user_for_help, "_manual_timeout", False
+        )
+
+        prompts = []
+
+        def slow_input(prompt):
+            prompts.append(prompt)
+            time.sleep(0.15)
+            return ""
+
+        monkeypatch.setattr("builtins.input", slow_input)
+        result = toolkit.shell_ask_user_for_help("sess-1", "Need input")
+        assert result == "No user response."
+        assert "sess-1" in prompts[0]
+    finally:
+        toolkit.cleanup()

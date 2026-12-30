@@ -20,7 +20,7 @@ from typing import List, Optional
 import requests
 
 from camel.toolkits import FunctionTool
-from camel.toolkits.base import BaseToolkit
+from camel.toolkits.base import BaseToolkit, manual_timeout
 from camel.utils import MCPServer, handle_http_error
 
 LINKEDIN_POST_LIMIT = 1300
@@ -90,6 +90,7 @@ class LinkedInToolkit(BaseToolkit):
                 f"Response: {response.text}"
             )
 
+    @manual_timeout
     def delete_post(self, post_id: str) -> str:
         r"""Deletes a LinkedIn post with the specified ID
         for an authorized user.
@@ -116,7 +117,8 @@ class LinkedInToolkit(BaseToolkit):
         )
 
         confirm = input(
-            "Are you sure you want to delete this post? (yes/no): "
+            f"Are you sure you want to delete LinkedIn post {post_id}? "
+            "(yes/no): "
         )
         if confirm.lower() != "yes":
             return "Execution cancelled by the user."
@@ -126,10 +128,17 @@ class LinkedInToolkit(BaseToolkit):
             "Content-Type": "application/json",
         }
 
-        response = requests.delete(
-            f"https://api.linkedin.com/v2/ugcPosts/{post_id}",
-            headers=headers,
-        )
+        try:
+            response = requests.delete(
+                f"https://api.linkedin.com/v2/ugcPosts/{post_id}",
+                headers=headers,
+                timeout=self.timeout,
+            )
+        except requests.Timeout:
+            return (
+                f"Function `delete_post` execution timed out, "
+                f"exceeded {self.timeout} seconds."
+            )
 
         if response.status_code != HTTPStatus.NO_CONTENT:
             error_type = handle_http_error(response)
