@@ -502,6 +502,13 @@ class ChatAgent(BaseAgent):
             automatically, so use an appropriately protected directory. Paths
             refer to the host running the agent and may not be accessible
             inside sandboxed tools. (default: :obj:`None`)
+        max_tool_calls (Optional[int], optional): Limit internal tool calls
+            per non-streaming :obj:`step` or :obj:`astep`, independently of
+            :obj:`max_iteration`. Excess calls receive a rejection result.
+            Once the limit is reached, the model is asked to finish without
+            tools. If it requests internal tools again, the step terminates.
+            Streaming and external tool calls are unaffected. (default:
+            :obj:`None`, unlimited)
     """
 
     def __init__(
@@ -551,6 +558,7 @@ class ChatAgent(BaseAgent):
         stream_accumulate: Optional[bool] = None,
         summary_window_ratio: float = 0.6,
         tool_log_dir: Optional[Union[str, Path]] = None,
+        max_tool_calls: Optional[int] = None,
     ) -> None:
         if isinstance(model, ModelManager):
             self.model_backend = model
@@ -651,6 +659,16 @@ class ChatAgent(BaseAgent):
         self.terminated = False
         self.response_terminators = response_terminators or []
         self.max_iteration = max_iteration
+        if max_tool_calls is not None and (
+            isinstance(max_tool_calls, bool)
+            or not isinstance(max_tool_calls, int)
+            or max_tool_calls < 1
+        ):
+            raise ValueError(
+                "max_tool_calls must be a positive integer or None, got "
+                f"{max_tool_calls!r}"
+            )
+        self.max_tool_calls = max_tool_calls
         self.stop_event = stop_event
         self.tool_execution_timeout = tool_execution_timeout
         self.mask_tool_output = mask_tool_output
@@ -3262,6 +3280,7 @@ class ChatAgent(BaseAgent):
         step_token_usage = self._create_token_usage_tracker()
         iteration_count: int = 0
         prev_num_openai_messages: int = 0
+        remaining_calls = self.max_tool_calls
 
         # Track if we've recorded tool calls for the current response
         # to avoid duplicate assistant message recording
@@ -3286,13 +3305,13 @@ class ChatAgent(BaseAgent):
                 return self._step_terminate(
                     e.args[1], tool_call_records, "max_tokens_exceeded"
                 )
-            # Get response from model backend
+            budget_exhausted = remaining_calls == 0
             response = self._get_model_response(
                 openai_messages,
                 current_iteration=iteration_count,
                 response_format=response_format,
                 tool_schemas=[]
-                if disable_tools
+                if disable_tools or budget_exhausted
                 else self._get_full_tool_schemas(),
                 prev_num_openai_messages=prev_num_openai_messages,
             )
@@ -3357,6 +3376,14 @@ class ChatAgent(BaseAgent):
 
                 # Execute internal tools only
                 for tool_call_request in internal_tool_requests:
+                    if remaining_calls == 0:
+                        tool_call_records.append(
+                            self._record_budget_rejection(tool_call_request)
+                        )
+                        continue
+                    if remaining_calls is not None:
+                        remaining_calls -= 1
+
                     if (
                         self.pause_event is not None
                         and not self.pause_event.is_set()
@@ -3372,6 +3399,14 @@ class ChatAgent(BaseAgent):
                 # If we found external tool calls, break the loop
                 if external_tool_call_requests:
                     break
+
+                # The model requested tools even after we withheld them.
+                if budget_exhausted:
+                    return self._step_terminate(
+                        accumulated_context_tokens,
+                        tool_call_records,
+                        "max_tool_calls_exceeded",
+                    )
 
                 if (
                     self.max_iteration is not None
@@ -3591,6 +3626,7 @@ class ChatAgent(BaseAgent):
         step_token_usage = self._create_token_usage_tracker()
         iteration_count: int = 0
         prev_num_openai_messages: int = 0
+        remaining_calls = self.max_tool_calls
 
         # Track if we've recorded tool calls for the current response
         # to avoid duplicate assistant message recording
@@ -3614,13 +3650,13 @@ class ChatAgent(BaseAgent):
                 return self._step_terminate(
                     e.args[1], tool_call_records, "max_tokens_exceeded"
                 )
-            # Get response from model backend
+            budget_exhausted = remaining_calls == 0
             response = await self._aget_model_response(
                 openai_messages,
                 current_iteration=iteration_count,
                 response_format=response_format,
                 tool_schemas=[]
-                if disable_tools
+                if disable_tools or budget_exhausted
                 else self._get_full_tool_schemas(),
                 prev_num_openai_messages=prev_num_openai_messages,
             )
@@ -3685,6 +3721,14 @@ class ChatAgent(BaseAgent):
 
                 # Execute internal tools only
                 for tool_call_request in internal_tool_requests:
+                    if remaining_calls == 0:
+                        tool_call_records.append(
+                            self._record_budget_rejection(tool_call_request)
+                        )
+                        continue
+                    if remaining_calls is not None:
+                        remaining_calls -= 1
+
                     if (
                         self.pause_event is not None
                         and not self.pause_event.is_set()
@@ -3704,6 +3748,14 @@ class ChatAgent(BaseAgent):
                 # If we found an external tool call, break the loop
                 if external_tool_call_requests:
                     break
+
+                # The model requested tools even after we withheld them.
+                if budget_exhausted:
+                    return self._step_terminate(
+                        accumulated_context_tokens,
+                        tool_call_records,
+                        "max_tool_calls_exceeded",
+                    )
 
                 if (
                     self.max_iteration is not None
@@ -4373,6 +4425,19 @@ class ChatAgent(BaseAgent):
             msgs=[],
             terminated=self.terminated,
             info=info,
+        )
+
+    def _record_budget_rejection(
+        self, request: ToolCallRequest
+    ) -> ToolCallingRecord:
+        r"""Pair a rejected call with its tool result in message history."""
+        return self._record_tool_calling(
+            request.tool_name,
+            request.args,
+            f"Tool call skipped: max_tool_calls ({self.max_tool_calls}) "
+            "reached for this step.",
+            request.tool_call_id,
+            extra_content=request.extra_content,
         )
 
     def _tool_failure(
@@ -6563,6 +6628,7 @@ class ChatAgent(BaseAgent):
                 self.model_backend.scheduling_strategy.__name__
             ),
             max_iteration=self.max_iteration,
+            max_tool_calls=self.max_tool_calls,
             stop_event=self.stop_event,
             tool_execution_timeout=self.tool_execution_timeout,
             pause_event=self.pause_event,
