@@ -12,6 +12,7 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 import inspect
+from string import Formatter
 from typing import Any, Callable, Dict, Optional, Set, TypeVar, Union
 
 from camel.interpreters import BaseInterpreter, SubprocessInterpreter
@@ -107,9 +108,7 @@ class TextPrompt(str):
         return get_prompt_template_key_words(self)
 
     def format(self, *args: Any, **kwargs: Any) -> 'TextPrompt':
-        r"""Overrides the built-in :obj:`str.format` method to allow for
-        default values in the format string. This is used to allow formatting
-        the partial string.
+        r"""Formats supplied fields and leaves missing placeholders unchanged.
 
         Args:
             *args (Any): Variable length argument list.
@@ -119,9 +118,49 @@ class TextPrompt(str):
             TextPrompt: A new :obj:`TextPrompt` object with the format string
                 replaced with the formatted string.
         """
-        default_kwargs = {key: '{' + f'{key}' + '}' for key in self.key_words}
-        default_kwargs.update(kwargs)
-        return TextPrompt(super().format(*args, **default_kwargs))
+        formatter = Formatter()
+        auto_index = 0
+
+        def missing(name: str) -> bool:
+            nonlocal auto_index
+            root = name.partition('.')[0].partition('[')[0]
+            if not root:
+                auto_index += 1
+                return auto_index > len(args)
+            if root.isdecimal():
+                return int(root) >= len(args)
+            return root not in kwargs
+
+        # Let str.format handle the spans between unresolved fields.
+        template = str(self)
+        parts = []
+        start = offset = arg_start = 0
+        for literal, name, spec, conversion in formatter.parse(template):
+            offset += len(literal)
+            if name is None:
+                offset += 1  # A doubled brace was parsed as one character.
+                continue
+
+            # Use the original text: parse() treats {name:} and {name} alike.
+            end = offset + 1 + len(name) + (2 if conversion else 0)
+            if template[end] == ':':
+                end += 1 + len(spec or '')
+            end += 1
+
+            # Count nested positional fields even if the outer one is missing.
+            unresolved = missing(name)
+            for _, nested, _, _ in formatter.parse(spec or ''):
+                if nested is not None:
+                    unresolved |= missing(nested)
+            if unresolved:
+                prefix = template[start:offset]
+                parts.append(prefix.format(*args[arg_start:], **kwargs))
+                parts.append(template[offset:end])
+                start, arg_start = end, auto_index
+            offset = end
+
+        parts.append(template[start:].format(*args[arg_start:], **kwargs))
+        return TextPrompt(''.join(parts))
 
 
 @wrap_prompt_functions
