@@ -23,6 +23,7 @@ from camel.models import AnthropicModel
 from camel.models.anthropic_model import (
     strip_trailing_whitespace_from_messages,
 )
+from camel.models.model_manager import ModelProcessingError
 from camel.types import ModelType
 from camel.utils import AnthropicTokenCounter, BaseTokenCounter
 
@@ -580,6 +581,39 @@ def test_convert_anthropic_response_stop_reasons():
         assert result.choices[0].finish_reason == openai_reason
 
 
+def test_convert_anthropic_response_schema_enforcement_failed_raises():
+    """A reply that broke the schema must not reach the agent.
+
+    Anthropic returns HTTP 200 with stop_reason "schema_enforcement_failed"
+    and can keep earlier strict tool calls in the content. The docs say to
+    discard the reply and not run its tool calls.
+    """
+    model = AnthropicModel(
+        ModelType.CLAUDE_HAIKU_4_5,
+        api_key="dummy_api_key",
+    )
+
+    tool_block = MagicMock()
+    tool_block.type = "tool_use"
+    tool_block.id = "toolu_a"
+    tool_block.name = "get_weather"
+    tool_block.input = {"city": "Paris"}
+    mock_response = MagicMock()
+    mock_response.content = [tool_block]
+    mock_response.stop_reason = "schema_enforcement_failed"
+    mock_response.id = "msg_123"
+    mock_response.usage = MagicMock()
+    mock_response.usage.input_tokens = 0
+    mock_response.usage.output_tokens = 0
+
+    with pytest.raises(
+        ModelProcessingError, match="schema_enforcement_failed"
+    ):
+        model._convert_anthropic_to_openai_response(
+            mock_response, "claude-haiku-4-5"
+        )
+
+
 def test_convert_tools_none():
     """Test conversion of None tools."""
     model = AnthropicModel(
@@ -1020,6 +1054,31 @@ def test_convert_stream_chunk_message_delta_refusal():
     )
 
     assert result.choices[0].finish_reason == "content_filter"
+
+
+def test_convert_stream_chunk_message_delta_schema_enforcement_failed():
+    """A streamed reply that broke the schema must raise, not read as "stop".
+
+    Without this the message_delta chunk carries finish_reason=None, then
+    message_stop coerces it to "stop" and the agent runs the streamed tool
+    calls.
+    """
+    model = AnthropicModel(
+        ModelType.CLAUDE_HAIKU_4_5,
+        api_key="dummy_api_key",
+    )
+
+    mock_chunk = MagicMock()
+    mock_chunk.type = "message_delta"
+    mock_chunk.delta = MagicMock()
+    mock_chunk.delta.stop_reason = "schema_enforcement_failed"
+
+    with pytest.raises(
+        ModelProcessingError, match="schema_enforcement_failed"
+    ):
+        model._convert_anthropic_stream_to_openai_chunk(
+            mock_chunk, "claude-haiku-4-5", {}
+        )
 
 
 def test_convert_stream_chunk_message_stop():

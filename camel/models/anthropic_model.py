@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from camel.configs import AnthropicConfig
 from camel.messages import OpenAIMessage
 from camel.models.base_model import BaseModelBackend
+from camel.models.model_manager import ModelProcessingError
 from camel.types import ChatCompletion, ChatCompletionChunk, ModelType
 from camel.utils import (
     AnthropicTokenCounter,
@@ -44,6 +45,23 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+# Stop reason for a reply that did not match the structured output schema or a
+# strict tool's input schema. Anthropic's docs say to discard the whole reply:
+# do not run its tool calls and do not keep it in the conversation.
+# https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons
+_SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed"
+
+
+def _raise_if_schema_enforcement_failed(stop_reason: Any) -> None:
+    r"""Raise when Anthropic stopped because the output broke the schema."""
+    if stop_reason == _SCHEMA_ENFORCEMENT_FAILED:
+        raise ModelProcessingError(
+            "Anthropic stopped with 'schema_enforcement_failed': the output "
+            "did not match the structured output or strict tool schema. The "
+            "reply was discarded and its tool calls were not run."
+        )
+
 
 # Anthropic structured-output schema complexity limits:
 # https://platform.claude.com/docs/en/build-with-claude/structured-outputs
@@ -692,6 +710,7 @@ class AnthropicModel(BaseModelBackend):
         finish_reason = None
         if hasattr(response, "stop_reason"):
             stop_reason = response.stop_reason
+            _raise_if_schema_enforcement_failed(stop_reason)
             if stop_reason == "end_turn":
                 finish_reason = "stop"
             elif stop_reason == "max_tokens":
@@ -928,6 +947,7 @@ class AnthropicModel(BaseModelBackend):
                     chunk.delta, "stop_reason"
                 ):
                     stop_reason = chunk.delta.stop_reason
+                    _raise_if_schema_enforcement_failed(stop_reason)
                     if stop_reason == "end_turn":
                         finish_reason = "stop"
                     elif stop_reason == "max_tokens":
