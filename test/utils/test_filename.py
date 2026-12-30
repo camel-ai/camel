@@ -101,6 +101,25 @@ def test_sanitize_filename_empty():
     assert sanitize_filename("", default="default") == "default"
 
 
+def test_sanitize_filename_empty_respects_max_length():
+    """Test that empty-result fallbacks are truncated to max_length."""
+    # Empty input with a long default and small max_length.
+    assert sanitize_filename("", default="long_default", max_length=3) == "lon"
+    # Input that sanitizes to empty (only invalid characters).
+    assert (
+        sanitize_filename("///", default="long_default", max_length=3) == "lon"
+    )
+    # Built-in default truncated when max_length is smaller than "index".
+    assert sanitize_filename("", max_length=3) == "ind"
+    assert sanitize_filename("///", max_length=3) == "ind"
+    # Default already shorter than max_length is returned unchanged.
+    assert sanitize_filename("", default="idx", max_length=10) == "idx"
+    # Default of length max_length is returned unchanged.
+    assert sanitize_filename("", default="abc", max_length=3) == "abc"
+    # Default longer than max_length is truncated on the boundary.
+    assert sanitize_filename("///", default="abcdef", max_length=3) == "abc"
+
+
 def test_sanitize_filename_max_length():
     """Test maximum length handling."""
     long_name = "a" * (MAX_FILENAME_LENGTH + 10)

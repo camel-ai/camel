@@ -51,27 +51,27 @@ def sanitize_filename(
     """
     if max_length < 1:
         raise ValueError(
-            f"`max_length` must be greater than " f"0, got {max_length}"
+            f"`max_length` must be greater than 0, got {max_length}"
         )
 
     if not url_name:
-        return default
+        return default[:max_length]
 
     # Normalize Unicode characters by removing characters
     # such as accents and special characters:
-    # café☕.txt -> cafe.txt
+    # café☕.txt -> cafe_txt
     url_name = unicodedata.normalize('NFKD', url_name)
     url_name = url_name.encode('ASCII', 'ignore').decode('ASCII')
 
     # Replace special characters such as:
-    # Separators: my/file:name*.txt -> my_file_name.txt etc.
+    # Separators: my/file:name*.txt -> my_file_name_txt etc.
     url_name = re.sub(r'[\\/:*?"<>|.]', '_', url_name)
     url_name = re.sub(r'_+', '_', url_name)  # Collapse multiple underscores
     url_name = url_name.strip('_')  # Remove leading/trailing underscores
 
     # Handle empty result if all characters are invalid:
     if not url_name:
-        return default
+        return default[:max_length]
 
     # Handle Windows reserved names
     if platform.system() == "Windows" and url_name.upper() in WINDOWS_RESERVED:
