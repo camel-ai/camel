@@ -227,3 +227,91 @@ def test_function_tool_generate_schema_with_retries(
     }
 
     assert function_tool.openai_tool_schema == expected_schema
+
+
+@pytest.mark.parametrize("max_retries", [None, 0])
+@patch('camel.toolkits.function_tool.logger')
+@patch('camel.toolkits.function_tool.generate_docstring')
+def test_synthesize_openai_tool_schema_zero_retries_raises(
+    mock_generate_docstring, mock_logger, mock_model, max_retries
+):
+    mock_generate_docstring.side_effect = RuntimeError("synthesis failed")
+    function_tool = FunctionTool(
+        func=sample_function,
+        synthesize_schema_model=mock_model,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"Failed to synthesize the OpenAI tool Schema after 0 retries\.",
+    ) as exc_info:
+        function_tool.synthesize_openai_tool_schema(max_retries=max_retries)
+
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert mock_generate_docstring.call_count == 1
+    mock_logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("max_retries", [1, 2])
+@patch('camel.toolkits.function_tool.logger')
+@patch('camel.toolkits.function_tool.generate_docstring')
+def test_synthesize_openai_tool_schema_retry_exhaustion_counts(
+    mock_generate_docstring, mock_logger, mock_model, max_retries
+):
+    mock_generate_docstring.side_effect = RuntimeError("synthesis failed")
+    function_tool = FunctionTool(
+        func=sample_function,
+        synthesize_schema_model=mock_model,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            rf"Failed to synthesize the OpenAI tool Schema after "
+            rf"{max_retries} retries\."
+        ),
+    ) as exc_info:
+        function_tool.synthesize_openai_tool_schema(max_retries=max_retries)
+
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert mock_generate_docstring.call_count == max_retries + 1
+    assert mock_logger.warning.call_count == max_retries
+
+
+@pytest.mark.parametrize("max_retries", [1, 2])
+@patch('camel.toolkits.function_tool.logger')
+@patch('camel.toolkits.function_tool.generate_docstring')
+def test_synthesize_openai_tool_schema_succeeds_on_final_retry(
+    mock_generate_docstring, mock_logger, mock_model, max_retries
+):
+    valid_doc = sample_function.__doc__
+    mock_generate_docstring.side_effect = [
+        RuntimeError("transient error") for _ in range(max_retries)
+    ] + [valid_doc]
+    function_tool = FunctionTool(
+        func=sample_function,
+        synthesize_schema_model=mock_model,
+    )
+
+    schema = function_tool.synthesize_openai_tool_schema(
+        max_retries=max_retries
+    )
+
+    assert schema['function']['name'] == 'sample_function'
+    assert mock_generate_docstring.call_count == max_retries + 1
+    assert mock_logger.warning.call_count == max_retries
+
+
+@patch('camel.toolkits.function_tool.generate_docstring')
+def test_synthesize_openai_tool_schema_negative_max_retries_raises(
+    mock_generate_docstring, mock_model
+):
+    function_tool = FunctionTool(
+        func=sample_function,
+        synthesize_schema_model=mock_model,
+    )
+
+    with pytest.raises(ValueError, match="non-negative"):
+        function_tool.synthesize_openai_tool_schema(max_retries=-1)
+
+    mock_generate_docstring.assert_not_called()
