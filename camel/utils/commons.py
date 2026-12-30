@@ -340,6 +340,7 @@ def api_keys_required(
                     'KLAVIS_API_KEY': "https://www.klavis.ai/docs",
                     'XAI_API_KEY': "https://docs.x.ai/docs/overview",
                     'AVIAN_API_KEY': "https://avian.io",
+                    'LUNOMI_API_KEY': "https://lunomi.io/keys",
                     'ORCAROUTER_API_KEY': "https://www.orcarouter.ai/",
                     'QUERIT_API_KEY': "https://www.querit.ai/en/dashboard/home",
                     'PERPLEXITY_API_KEY': "https://www.perplexity.ai/account/api",
