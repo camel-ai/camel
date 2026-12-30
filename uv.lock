@@ -58,6 +58,19 @@ wheels = [
 ]
 
 [[package]]
+name = "agent-hooks-sdk"
+version = "0.1.0b3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/20/bb/1601e190adfd00cd6c00215be6f07498039ef122da3da6172ebd49458c30/agent_hooks_sdk-0.1.0b3.tar.gz", hash = "sha256:5a53fe5aec97ee6b08642398ea0ecc493b8dd7e08272f3927ff6876219fb2fec", size = 233539, upload-time = "2026-10-22T08:28:33.711Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/29/4a/719078a56ea0a980d0ecedfca155cc76cdf541d13a6ed43657aeeb2ab22f/agent_hooks_sdk-0.1.0b3-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:92083fc46bea28a868d4440b4be76d1bcb71137b598352b5f8c0a349d2d2e14d", size = 796645, upload-time = "2026-10-22T08:28:26.66Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/d9/8c44d3ddeed8548b6f0a31a786cfc25d24af3adc6cc327d63a85a517375e/agent_hooks_sdk-0.1.0b3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:910b9cc111109e9013aec511fc83271c4c58d316b73e2b68d24aa05e002eca27", size = 758462, upload-time = "2026-10-22T08:28:28.332Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/56/ccbec5af101c8fb0df233f9ca3bd2c2cbc8d5dbfa94fb8e49f176d46b680/agent_hooks_sdk-0.1.0b3-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:9f1504625ccf8aff3a83c5bb0370221e0c7461e5ebcc37ae2adc98418cebd82a", size = 817431, upload-time = "2026-10-22T08:28:29.645Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/b6/4a1e61a5c46e108c46e050448aea151c6fd902f60c1c03f6dcbd727b39b2/agent_hooks_sdk-0.1.0b3-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:a471666a8f3d995a2b4c831c3790704b14bf5b7d595f82f5009c36ef25d05090", size = 855623, upload-time = "2026-10-22T08:28:30.983Z" },
+    { url = "https://files.pythonhosted.org/packages/03/92/f8885f6f1f85c49c8016a7b6194ce1ab15dc544944c0e1d306b800b092e2/agent_hooks_sdk-0.1.0b3-cp310-abi3-win_amd64.whl", hash = "sha256:f92903b98196d255e23fd921df7ec957c3fc214461bd590c94aa7eeab9ea7920", size = 676518, upload-time = "2026-10-22T08:28:32.413Z" },
+]
+
+[[package]]
 name = "agentops"
 version = "0.3.24"
 source = { registry = "https://pypi.org/simple" }
@@ -918,6 +931,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+agent-hooks = [
+    { name = "agent-hooks-sdk" },
+]
 all = [
     { name = "aci-sdk" },
     { name = "agentops" },
@@ -1394,6 +1410,7 @@ requires-dist = [
     { name = "aci-sdk", marker = "extra == 'all'", specifier = ">=1.0.0b1" },
     { name = "aci-sdk", marker = "extra == 'dev-tools'", specifier = ">=1.0.0b1" },
     { name = "aci-sdk", marker = "extra == 'owl'", specifier = ">=1.0.0b1" },
+    { name = "agent-hooks-sdk", marker = "extra == 'agent-hooks'", specifier = ">=0.1.0b3,<0.2" },
     { name = "agentops", marker = "extra == 'all'", specifier = ">=0.3.21,<0.4" },
     { name = "agentops", marker = "extra == 'dev-tools'", specifier = ">=0.3.21,<0.4" },
     { name = "aiosqlite", marker = "extra == 'all'", specifier = ">=0.20.0,<0.21" },
@@ -1813,7 +1830,7 @@ requires-dist = [
     { name = "yt-dlp", marker = "extra == 'media-tools'", specifier = ">=2024.11.4,<2025" },
     { name = "yt-dlp", marker = "extra == 'owl'", specifier = ">=2024.11.4,<2025" },
 ]
-provides-extras = ["dev", "docs", "rag", "web-tools", "document-tools", "media-tools", "communication-tools", "data-tools", "research-tools", "dev-tools", "model-platforms", "huggingface", "storage", "owl", "eigent", "all", "earth-science"]
+provides-extras = ["dev", "docs", "rag", "web-tools", "document-tools", "media-tools", "communication-tools", "data-tools", "research-tools", "dev-tools", "model-platforms", "huggingface", "storage", "owl", "eigent", "all", "agent-hooks", "earth-science"]
 
 [[package]]
 name = "certifi"
