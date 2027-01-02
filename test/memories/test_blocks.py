@@ -75,6 +75,12 @@ class TestChatHistoryBlock:
         assert all(isinstance(record, ContextRecord) for record in records)
         assert len(records) == 5
 
+    @pytest.mark.parametrize("bad_count", [True, False])
+    def test_pop_records_rejects_bool(self, mock_storage, bad_count):
+        chat_history = ChatHistoryBlock(storage=mock_storage)
+        with pytest.raises(TypeError, match="must be an integer"):
+            chat_history.pop_records(bad_count)
+
     def test_retrieve_with_zero_window_size(self, mock_storage):
         mock_records = generate_mock_records(3)
         mock_storage.load.return_value = mock_records
