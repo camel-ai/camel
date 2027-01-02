@@ -196,6 +196,42 @@ class TestVectorDBBlock:
         vector_db.write_records(records_to_write)
         mock_storage.add.assert_called_once()
 
+    def test_write_records_skips_storage_add_when_no_valid_records(
+        self, mock_storage, mock_embedding
+    ):
+        vector_db = VectorDBBlock(
+            storage=mock_storage, embedding=mock_embedding
+        )
+        empty_records = [
+            MemoryRecord(
+                message=BaseMessage("assistant", RoleType.ASSISTANT, None, ""),
+                role_at_backend=OpenAIBackendRole.ASSISTANT,
+            ),
+            MemoryRecord(
+                message=BaseMessage(
+                    "assistant", RoleType.ASSISTANT, None, "   "
+                ),
+                role_at_backend=OpenAIBackendRole.ASSISTANT,
+            ),
+        ]
+
+        vector_db.write_records([])
+        vector_db.write_records(empty_records)
+        mock_embedding.embed.assert_not_called()
+        mock_storage.add.assert_not_called()
+
+    def test_retrieve_returns_empty_for_blank_keyword(
+        self, mock_storage, mock_embedding
+    ):
+        vector_db = VectorDBBlock(
+            storage=mock_storage, embedding=mock_embedding
+        )
+
+        assert vector_db.retrieve("") == []
+        assert vector_db.retrieve("   ") == []
+        mock_embedding.embed.assert_not_called()
+        mock_storage.query.assert_not_called()
+
     def test_clear_history(self, mock_storage):
         vector_db = VectorDBBlock(storage=mock_storage)
         vector_db.clear()

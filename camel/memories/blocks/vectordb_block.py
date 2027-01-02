@@ -66,6 +66,8 @@ class VectorDBBlock(MemoryBlock):
             List[ContextRecord]: A list of memory records retrieved from the
                 vector database based on similarity to :obj:`current_state`.
         """
+        if not keyword or not keyword.strip():
+            return []
         query_vector = self.embedding.embed(keyword)
         results = self.storage.query(
             VectorDBQuery(query_vector=query_vector, top_k=limit)
@@ -95,6 +97,8 @@ class VectorDBBlock(MemoryBlock):
             for record in records
             if record.message.content and record.message.content.strip()
         ]
+        if not valid_records:
+            return
 
         v_records = [
             VectorRecord(
