@@ -75,6 +75,21 @@ class TestChatHistoryBlock:
         assert all(isinstance(record, ContextRecord) for record in records)
         assert len(records) == 5
 
+    def test_retrieve_keeps_developer_message_score_at_one(
+        self, mock_storage
+    ):
+        mock_records = generate_mock_records(3)
+        mock_records[0]["role_at_backend"] = OpenAIBackendRole.DEVELOPER.value
+        mock_storage.load.return_value = mock_records
+        chat_history = ChatHistoryBlock(storage=mock_storage, keep_rate=0.5)
+
+        records = chat_history.retrieve()
+        assert (
+            records[0].memory_record.role_at_backend
+            == OpenAIBackendRole.DEVELOPER
+        )
+        assert records[0].score == 1.0
+
     def test_retrieve_with_zero_window_size(self, mock_storage):
         mock_records = generate_mock_records(3)
         mock_storage.load.return_value = mock_records
