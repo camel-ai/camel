@@ -180,7 +180,7 @@ class ChatHistoryBlock(MemoryBlock):
         Returns:
             List[MemoryRecord]: The removed records in chronological order.
         """
-        if not isinstance(count, int):
+        if isinstance(count, bool) or not isinstance(count, int):
             raise TypeError("`count` must be an integer.")
         if count < 0:
             raise ValueError("`count` must be non-negative.")
