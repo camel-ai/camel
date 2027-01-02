@@ -113,6 +113,7 @@ class CriticAgent(ChatAgent):
             f"{messages[0].role_name} ({messages[0].role_type}). "
             "Please choose an option:\n"
         )
+        self.options_dict.clear()
         for index, option in enumerate(options):
             flatten_options += f"Option {index + 1}:\n{option}\n\n"
             self.options_dict[str(index + 1)] = option
