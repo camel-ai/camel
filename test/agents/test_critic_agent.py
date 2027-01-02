@@ -15,7 +15,9 @@ import pytest
 
 from camel.agents import CriticAgent
 from camel.messages import BaseMessage
-from camel.types import RoleType
+from camel.models import StubModel
+from camel.responses import ChatAgentResponse
+from camel.types import ModelType, RoleType
 
 
 @pytest.fixture
@@ -123,3 +125,54 @@ def test_reduce_step(critic_agent: CriticAgent):
     assert (critic_response.msg == messages[0]) or (
         critic_response.msg == messages[1]
     )
+
+
+def test_flatten_options_clears_stale_options(monkeypatch):
+    critic = CriticAgent(
+        BaseMessage.make_assistant_message(
+            role_name="critic",
+            content="You are a critic who selects an option.",
+        ),
+        model=StubModel(ModelType.STUB),
+        retry_attempts=2,
+    )
+    first_round = [
+        BaseMessage.make_user_message(role_name="user", content="Apple"),
+        BaseMessage.make_user_message(role_name="user", content="Banana"),
+        BaseMessage.make_user_message(role_name="user", content="Cherry"),
+    ]
+    second_round = [
+        BaseMessage.make_user_message(role_name="user", content="Dog"),
+        BaseMessage.make_user_message(role_name="user", content="Cat"),
+    ]
+
+    critic.flatten_options(first_round)
+    assert critic.options_dict == {
+        "1": "Apple",
+        "2": "Banana",
+        "3": "Cherry",
+    }
+
+    prompt = critic.flatten_options(second_round)
+    assert critic.options_dict == {"1": "Dog", "2": "Cat"}
+    assert "([1-2])" in prompt
+
+    # Returning stale option "3" from the first round must be retried.
+    replies = iter(["I choose option 3", "I choose option 2"])
+    monkeypatch.setattr(
+        critic,
+        "step",
+        lambda _: ChatAgentResponse(
+            msgs=[
+                BaseMessage.make_assistant_message(
+                    role_name="critic", content=next(replies)
+                )
+            ],
+            terminated=False,
+            info={},
+        ),
+    )
+    input_message = BaseMessage.make_user_message(
+        role_name="user", content=prompt
+    )
+    assert critic.get_option(input_message) == "Cat"

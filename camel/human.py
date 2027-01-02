@@ -67,6 +67,7 @@ class Human:
             f"{messages[0].role_name} ({messages[0].role_type}). "
             "Please choose an option:\n"
         )
+        self.options_dict.clear()
         for index, option in enumerate(options):
             print_text_animated(
                 self.logger_color
