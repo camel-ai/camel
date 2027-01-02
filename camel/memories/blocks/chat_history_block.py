@@ -130,8 +130,11 @@ class ChatHistoryBlock(MemoryBlock):
         output_records = []
         score = 1.0
         for record in reversed(chat_records):
-            if record.role_at_backend == OpenAIBackendRole.SYSTEM:
-                # System messages are always kept.
+            if record.role_at_backend in {
+                OpenAIBackendRole.SYSTEM,
+                OpenAIBackendRole.DEVELOPER,
+            }:
+                # System and developer messages are always kept.
                 output_records.append(
                     ContextRecord(
                         memory_record=record,
