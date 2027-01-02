@@ -298,12 +298,14 @@ class LongtermAgentMemory(AgentMemory):
             records (List[MemoryRecord]): Messages to be added to the vector
                 database.
         """
-        self.vector_db_block.write_records(records)
-        self.chat_history_block.write_records(records)
-
         for record in records:
+            if record.agent_id == "" and self.agent_id is not None:
+                record.agent_id = self.agent_id
             if record.role_at_backend == OpenAIBackendRole.USER:
                 self._current_topic = record.message.content
+
+        self.vector_db_block.write_records(records)
+        self.chat_history_block.write_records(records)
 
     def clear(self) -> None:
         r"""Removes all records from the memory."""

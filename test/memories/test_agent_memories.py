@@ -109,6 +109,45 @@ class TestLongtermAgentMemory:
         mock_vector_db_block.write_records.assert_called_once_with(records)
         assert memory._current_topic == "test message 4"
 
+    def test_write_records_propagates_agent_id(
+        self,
+        mock_chat_history_block,
+        mock_vector_db_block,
+        mock_context_creator,
+    ):
+        observed_vector_ids = []
+        observed_chat_ids = []
+        mock_vector_db_block.write_records.side_effect = (
+            lambda recs: observed_vector_ids.extend(r.agent_id for r in recs)
+        )
+        mock_chat_history_block.write_records.side_effect = (
+            lambda recs: observed_chat_ids.extend(r.agent_id for r in recs)
+        )
+        memory = LongtermAgentMemory(
+            mock_context_creator,
+            chat_history_block=mock_chat_history_block,
+            vector_db_block=mock_vector_db_block,
+            agent_id="agent-42",
+        )
+        records = [
+            MemoryRecord(
+                message=BaseMessage("user", RoleType.USER, None, "hello"),
+                role_at_backend=OpenAIBackendRole.USER,
+                agent_id="",
+            ),
+            MemoryRecord(
+                message=BaseMessage("user", RoleType.USER, None, "world"),
+                role_at_backend=OpenAIBackendRole.USER,
+                agent_id="explicit-agent",
+            ),
+        ]
+
+        memory.write_records(records)
+        assert observed_vector_ids == ["agent-42", "explicit-agent"]
+        assert observed_chat_ids == ["agent-42", "explicit-agent"]
+        assert records[0].agent_id == "agent-42"
+        assert records[1].agent_id == "explicit-agent"
+
     def test_clear(
         self,
         mock_chat_history_block,
